@@ -266,6 +266,26 @@ describe('live sensor scopes', () => {
     camera.stop();
   });
 
+  it('keep only the chosen sensors and cameras live for useAllSensors', async () => {
+    const rpc = fakeRpc();
+    const sensorIds = ref<string[]>([]);
+    const cameraIds = ref(['cam-2']);
+
+    const { result, stop } = inContext(rpc.client, () => useAllSensors({ sensorIds, cameraIds }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result.sensors.value.map((sensor) => sensor.id)).toEqual(['motion-1', 'motion-2']);
+    expect(rpc.subjects()).toEqual([MOTION_2, REGISTRY]);
+
+    sensorIds.value = ['motion-1'];
+    cameraIds.value = [];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rpc.subjects()).toEqual([MOTION_1, MOTION_2, REGISTRY]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(rpc.subjects()).toEqual([MOTION_1, REGISTRY]);
+    stop();
+  });
+
   it('move the live subscription with the camera after the release delay', async () => {
     const rpc = fakeRpc();
     const camera = ref('cam-1');

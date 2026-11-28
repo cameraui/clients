@@ -13,20 +13,28 @@ import type { CameraUiContext } from '../../types.js';
 
 type Listener = (msg: unknown) => void;
 
-const { tabVisible, tabShown } = vi.hoisted(() => ({ tabVisible: new Set<() => void>(), tabShown: { value: true } }));
+const { tabVisible, tabPaused, tabShown } = vi.hoisted(() => ({ tabVisible: new Set<() => void>(), tabPaused: new Set<() => void>(), tabShown: { value: true } }));
 
-vi.mock('../useTabVisibility.js', () => ({
-  useTabVisibility: () => ({
-    isVisible: tabShown,
-    onTabVisible: (cb: () => void) => {
-      tabVisible.add(cb);
-      return () => tabVisible.delete(cb);
-    },
-  }),
-}));
+vi.mock('../useTabVisibility.js', async () => {
+  const { tryOnScopeDispose } = await import('@vueuse/core');
+  function listen(set: Set<() => void>, cb: () => void): () => void {
+    set.add(cb);
+    const off = () => set.delete(cb);
+    tryOnScopeDispose(off);
+    return off;
+  }
+  return {
+    useTabVisibility: () => ({
+      isVisible: tabShown,
+      onTabVisible: (cb: () => void) => listen(tabVisible, cb),
+      onTabPaused: (cb: () => void) => listen(tabPaused, cb),
+    }),
+  };
+});
 
 const CAMERA = { _id: 'cam-1', name: 'Front', sources: [{ _id: 'src-1', role: 'high-resolution' }] } as unknown as Camera;
 const CAMERA_SUBJECT = 'camera.cam-1.subscriber';
+const CARD = expect.objectContaining({ variant: 'card' });
 
 function jpeg(tag: number): ArrayBuffer {
   return new Uint8Array([0xff, 0xd8, tag]).buffer;
@@ -42,7 +50,7 @@ function fakeClient() {
   const listeners = new Map<string, Set<Listener>>();
   const controller = {
     getCamera: vi.fn(async (): Promise<unknown> => CAMERA),
-    refreshStates: vi.fn(async () => ({ camera: CAMERA, cameraState: true, frameWorkerState: false, sensorStates: {} })),
+    refreshStates: vi.fn(async (): Promise<unknown> => ({ camera: CAMERA, cameraState: true, frameWorkerState: false, sensorStates: {}, viewerStateSubject: true })),
     snapshotWithMeta: vi.fn(async (): Promise<unknown> => ({ data: jpeg(1), ageMs: 0 })),
     snapshot: vi.fn(async (): Promise<unknown> => jpeg(1)),
   };
@@ -60,8 +68,12 @@ function fakeClient() {
     flush,
   } as unknown as RPCClient;
 
+  function emit(subject: string, msg: unknown): void {
+    for (const cb of listeners.get(subject) ?? []) cb(msg);
+  }
+
   function push(data: ArrayBuffer, fetchedAt: number): void {
-    for (const cb of listeners.get(CAMERA_SUBJECT) ?? []) cb({ type: 'snapshot:updated', data: { sourceId: 'src-1', snapshot: data, fetchedAt } });
+    emit(CAMERA_SUBJECT, { type: 'snapshot:updated', data: { sourceId: 'src-1', snapshot: data, fetchedAt } });
   }
 
   function active(): number {
@@ -70,7 +82,11 @@ function fakeClient() {
     return n;
   }
 
-  return { client, controller, flush, push, active };
+  function subjects(): string[] {
+    return [...listeners].filter(([, set]) => set.size > 0).map(([subject]) => subject);
+  }
+
+  return { client, controller, flush, emit, push, active, subjects };
 }
 
 function timeoutError(): Error {
@@ -112,6 +128,7 @@ beforeEach(() => {
 
 afterEach(() => {
   tabVisible.clear();
+  tabPaused.clear();
   tabShown.value = true;
   clearCameraCache();
   clearSnapshotCache();
@@ -294,6 +311,116 @@ describe('setSnapshot order', () => {
   });
 });
 
+describe('a reply that says the picture went out as a push', () => {
+  async function rig() {
+    const main = fakeClient();
+    const bulk = fakeClient();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(main.client), bulkRpc: shallowRef(bulk.client) }, CAMERA);
+    return { main, bulk, device };
+  }
+
+  it('asks with pushes while the device follows its camera and takes the push that came first', async () => {
+    const { main, bulk, device } = await rig();
+    const pushed = jpeg(2);
+    bulk.controller.snapshotWithMeta.mockImplementationOnce(async () => {
+      main.push(pushed, 7_000);
+      return { pushed: true, fetchedAt: 7_000, ageMs: 0 };
+    });
+
+    expect(await device.fetchSnapshot('src-1', true)).toBe(pushed);
+    expect(bulk.controller.snapshotWithMeta).toHaveBeenCalledWith('src-1', true, undefined, { variant: 'card', receivesPushes: true });
+    expect(getSnapshotStamp('cam-1', 'src-1')).toBe(7_000);
+    await device.close();
+  });
+
+  it('waits for a push that lands after the reply', async () => {
+    const { main, bulk, device } = await rig();
+    const pushed = jpeg(2);
+    bulk.controller.snapshotWithMeta.mockResolvedValueOnce({ pushed: true, fetchedAt: 7_000, ageMs: 0 });
+
+    const fetching = device.fetchSnapshot('src-1', true);
+    await vi.advanceTimersByTimeAsync(50);
+    main.push(pushed, 7_000);
+
+    expect(await fetching).toBe(pushed);
+    expect(bulk.controller.snapshotWithMeta).toHaveBeenCalledTimes(1);
+    await device.close();
+  });
+
+  it('asks once more for the bytes when the push never comes', async () => {
+    const { bulk, device } = await rig();
+    const fresh = jpeg(3);
+    bulk.controller.snapshotWithMeta
+      .mockResolvedValueOnce({ pushed: true, fetchedAt: 7_000, ageMs: 0 })
+      .mockResolvedValueOnce({ data: fresh, fetchedAt: 7_000, ageMs: 0 });
+
+    const fetching = device.fetchSnapshot('src-1', true);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(await fetching).toBe(fresh);
+    expect(bulk.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', false, undefined, { variant: 'card', receivesPushes: false });
+    expect(getSnapshot('cam-1')).toBe(fresh);
+    await device.close();
+  });
+});
+
+describe('a camera device in a hidden tab', () => {
+  it('follows only the camera state while the tab is paused and catches up once it is back', async () => {
+    const main = fakeClient();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(main.client) }, CAMERA);
+
+    for (const cb of tabPaused) cb();
+    await flush();
+    main.push(jpeg(2), 9_000);
+    main.emit('camera.cam-1.state', { type: 'cameraState', data: false });
+    await device.fetchSnapshot('src-1', true);
+
+    expect(main.subjects()).toEqual(expect.arrayContaining(['camera.cam-1.state']));
+    expect(main.subjects()).not.toContain(CAMERA_SUBJECT);
+    expect(getSnapshotStamp('cam-1', 'src-1')).toBeUndefined();
+    expect(device.connected.value).toBe(false);
+    expect(main.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', true, undefined, { variant: 'card', receivesPushes: false });
+    expect(main.controller.refreshStates).toHaveBeenCalledTimes(1);
+
+    for (const cb of tabVisible) cb();
+    await flush();
+    const pushed = jpeg(3);
+    main.push(pushed, 10_000);
+
+    expect(main.subjects()).not.toContain('camera.cam-1.state');
+    expect(getSnapshot('cam-1')).toBe(pushed);
+    expect(main.controller.refreshStates).toHaveBeenCalledTimes(2);
+    await device.close();
+  });
+
+  it('keeps the pictures on a server that keeps the state subject from viewers', async () => {
+    const main = fakeClient();
+    main.controller.refreshStates.mockResolvedValue({ camera: CAMERA, cameraState: true, frameWorkerState: false, sensorStates: {}, stateSubject: true });
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(main.client) }, CAMERA);
+
+    for (const cb of tabPaused) cb();
+    await flush();
+    const pushed = jpeg(2);
+    main.push(pushed, 9_000);
+
+    expect(main.subjects()).toContain(CAMERA_SUBJECT);
+    expect(main.subjects()).not.toContain('camera.cam-1.state');
+    expect(getSnapshot('cam-1')).toBe(pushed);
+    await device.close();
+  });
+
+  it('stops listening to the tab once it is closed', async () => {
+    const main = fakeClient();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(main.client) }, CAMERA);
+    expect(tabPaused.size).toBe(1);
+
+    await device.close();
+
+    expect(tabPaused.size).toBe(0);
+    expect(tabVisible.size).toBe(0);
+  });
+});
+
 describe('snapshot fetches on the bulk connection', () => {
   it('go over the bulk connection while it is up', async () => {
     const main = fakeClient();
@@ -442,7 +569,7 @@ describe('snapshot fetches on the bulk connection', () => {
     expect(bulk.controller.snapshotWithMeta).toHaveBeenCalledTimes(2);
     expect(bulk.flush).toHaveBeenCalledTimes(1);
     expect(main.controller.snapshotWithMeta).toHaveBeenCalledTimes(1);
-    expect(main.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', forceNew);
+    expect(main.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', forceNew, undefined, CARD);
     expect(getSnapshot('cam-1')).toBe(fresh);
     await device.close();
   });
@@ -964,13 +1091,13 @@ describe('useSnapshot after a reconnect', () => {
     const { result, stop } = inContext(ctx, () => useSnapshot('cam-1'));
     await vi.advanceTimersByTimeAsync(100);
     const shown = result.snapshot.value;
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, undefined, CARD);
 
     emit('reconnected');
     await vi.advanceTimersByTimeAsync(500);
 
     expect(rpc.controller.snapshotWithMeta).toHaveBeenCalledTimes(2);
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 1_000);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 1_000, CARD);
     expect(result.snapshot.value).toBe(shown);
     stop();
   });
@@ -1060,7 +1187,7 @@ describe('useSnapshot after a reconnect', () => {
     emit('reconnected');
     await vi.advanceTimersByTimeAsync(500);
 
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 5_000);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 5_000, CARD);
     expect(result.snapshot.value).toBe(pushed);
     stop();
   });
@@ -1105,7 +1232,7 @@ describe('useSnapshot after a reconnect', () => {
 
     await result.refresh();
 
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', true);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', true, undefined, CARD);
     stop();
   });
 
@@ -1119,7 +1246,7 @@ describe('useSnapshot after a reconnect', () => {
     await vi.advanceTimersByTimeAsync(500);
 
     expect(rpc.controller.snapshotWithMeta).toHaveBeenCalledTimes(2);
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, undefined, CARD);
     stop();
   });
 
@@ -1131,13 +1258,13 @@ describe('useSnapshot after a reconnect', () => {
     rpc.push(jpeg(2), 5_000);
     emit('reconnected');
     await vi.advanceTimersByTimeAsync(500);
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 5_000);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, 5_000, CARD);
 
     emit('reconnected');
     await vi.advanceTimersByTimeAsync(500);
 
     expect(rpc.controller.snapshotWithMeta).toHaveBeenCalledTimes(3);
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined);
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, undefined, CARD);
     stop();
   });
 });
@@ -1175,7 +1302,7 @@ describe('useSnapshot when the app comes back', () => {
     Object.assign(stored, { data: missed, fetchedAt: Date.now() - 20_000 });
     await comeBackAfter(0);
 
-    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, expect.any(Number));
+    expect(rpc.controller.snapshotWithMeta).toHaveBeenLastCalledWith('src-1', undefined, expect.any(Number), CARD);
     expect(result.snapshot.value).toBe(missed);
     stop();
   });

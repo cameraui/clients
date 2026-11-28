@@ -1,5 +1,5 @@
 import { SensorType } from '@camera.ui/sdk';
-import { computed, ref, shallowRef } from 'vue';
+import { computed, effectScope, ref, shallowRef } from 'vue';
 
 import { NamespaceManager } from '../server/index.js';
 import { createRetryTimer } from '../utils/createRetryTimer.js';
@@ -15,6 +15,7 @@ import {
   subscribeSnapshot,
   toBrowserTime,
 } from './useSnapshot.js';
+import { useTabVisibility } from './useTabVisibility.js';
 
 import type { RPCClient } from '@camera.ui/rpc';
 import type { Camera, CameraInput, CameraSource, ProbeConfig, ProbeStream } from '@camera.ui/sdk';
@@ -57,6 +58,7 @@ interface FetchedSnapshot {
 
 const NOT_MODIFIED = 'not-modified';
 const CLOCK_SAMPLE_MAX_MS = 5_000;
+const PUSH_WAIT_MS = 2_000;
 
 const snapshotWithMetaSupport = new WeakMap<RPCClient, boolean>();
 const sensorEventFanouts = new WeakMap<RPCClient, SensorEventFanout>();
@@ -88,6 +90,9 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
   let statesRun: Promise<void> | undefined;
   let statesNext: Promise<void> | undefined;
   let sensorRefreshQueued = false;
+  let picturesPaused = false;
+  let canPausePictures = false;
+  const visibilityScope = effectScope(true);
 
   const camera = shallowRef(initialCamera);
   const connected = ref(false);
@@ -195,16 +200,23 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     return mainOnly ? client : (liveBulkClient(bulkRpc) ?? client);
   }
 
-  async function snapshotFrom(client: RPCClient, sourceId: string, forceNew?: boolean): Promise<FetchedSnapshot | typeof NOT_MODIFIED | undefined> {
+  async function snapshotFrom(client: RPCClient, sourceId: string, forceNew?: boolean, withPushes = true): Promise<FetchedSnapshot | typeof NOT_MODIFIED | undefined> {
     const supported = snapshotWithMetaSupport.get(client);
     if (supported === false) return legacySnapshotFrom(client, sourceId, forceNew);
     try {
       const controller = client.createProxy<CameraDeviceInterface>(cameraNamespaces.cameraControllerRpc);
       const known = forceNew ? undefined : getSnapshotStamp(initialCamera._id, sourceId);
-      const result = known === undefined ? await controller.snapshotWithMeta(sourceId, forceNew) : await controller.snapshotWithMeta(sourceId, forceNew, known);
+      const result = await controller.snapshotWithMeta(sourceId, forceNew, known, { variant: 'card', receivesPushes: withPushes && receivesPictures() });
+      const repliedAt = Date.now();
       snapshotWithMetaSupport.set(client, true);
       if (result?.notModified) return NOT_MODIFIED;
-      return result?.data ? { data: result.data, fetchedAt: Date.now() - (result.ageMs ?? 0), stamp: result.fetchedAt } : undefined;
+      if (result?.pushed && result.fetchedAt !== undefined) {
+        // the push travels on the main link, this reply may have come first on the bulk lane
+        const pushed = await pictureFromPush(sourceId, result.fetchedAt);
+        if (!pushed) return snapshotFrom(client, sourceId, false, false);
+        return { data: pushed, fetchedAt: repliedAt - result.ageMs, stamp: result.fetchedAt };
+      }
+      return result?.data ? { data: result.data, fetchedAt: repliedAt - (result.ageMs ?? 0), stamp: result.fetchedAt } : undefined;
     } catch (err) {
       if ((err as { code?: unknown }).code === 'METHOD_NOT_FOUND') {
         snapshotWithMetaSupport.set(client, false);
@@ -217,6 +229,29 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     // a restarted server registers its cameras one by one, a missing responder then says nothing about the method
     if (!isLinkSettling(rpcRef)) snapshotWithMetaSupport.set(client, false);
     return result;
+  }
+
+  function receivesPictures(): boolean {
+    return !closed && !picturesPaused && !reconnecting && closeSubscription !== undefined;
+  }
+
+  function pictureFromPush(sourceId: string, fetchedAt: number): Promise<ArrayBuffer | undefined> {
+    const arrived = (): ArrayBuffer | undefined =>
+      (getSnapshotStamp(initialCamera._id, sourceId) ?? -Infinity) >= fetchedAt ? getSnapshot(initialCamera._id) : undefined;
+    const already = arrived();
+    if (already) return Promise.resolve(already);
+    return new Promise((resolve) => {
+      const unsubscribe = subscribeSnapshot(initialCamera._id, () => {
+        const data = arrived();
+        if (data) done(data);
+      });
+      const timer = setTimeout(() => done(undefined), PUSH_WAIT_MS);
+      function done(data: ArrayBuffer | undefined): void {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve(data);
+      }
+    });
   }
 
   async function legacySnapshotFrom(client: RPCClient, sourceId: string, forceNew?: boolean): Promise<FetchedSnapshot | undefined> {
@@ -272,6 +307,7 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     connected.value = response.cameraState;
     frameWorkerConnected.value = response.frameWorkerState;
     sensorStates.value = response.sensorStates;
+    canPausePictures = response.viewerStateSubject === true;
   }
 
   function refreshForSensors(): void {
@@ -351,7 +387,8 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     closeSensorSubscription?.();
     closeSensorSubscription = undefined;
 
-    const cameraSubscription = await rpcCall(rpcRef, (client) => client.subscribe<CameraDeviceListenerMessagePayload>(cameraNamespaces.cameraSubject, handleCameraEvent));
+    const subject = picturesPaused ? cameraNamespaces.cameraStateSubject : cameraNamespaces.cameraSubject;
+    const cameraSubscription = await rpcCall(rpcRef, (client) => client.subscribe<CameraDeviceListenerMessagePayload>(subject, handleCameraEvent));
     if (closed) {
       cameraSubscription();
       return;
@@ -364,7 +401,15 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     }
     closeSensorSubscription = sensorSubscription;
 
-    await refreshStates();
+    // a hidden tab catches up on the way back
+    if (!picturesPaused) await refreshStates();
+  }
+
+  function followPictures(follow: boolean): void {
+    // older servers keep the state subject from viewers
+    if (closed || picturesPaused === !follow || (!follow && !canPausePictures)) return;
+    picturesPaused = !follow;
+    reconnect().catch(() => {});
   }
 
   function reconnect(): Promise<void> {
@@ -404,6 +449,7 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
   async function close(): Promise<void> {
     closed = true;
     reconnectRetry.cancel();
+    visibilityScope.stop();
 
     closeSubscription?.();
     closeSubscription = undefined;
@@ -442,6 +488,12 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     await close();
     throw err;
   }
+
+  visibilityScope.run(() => {
+    const { onTabPaused, onTabVisible } = useTabVisibility();
+    onTabPaused(() => followPictures(false));
+    onTabVisible(() => followPictures(true));
+  });
 
   return {
     id: initialCamera._id,

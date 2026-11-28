@@ -173,6 +173,7 @@ export type {
   UseRpcCallReturn,
   UseRpcSubscriptionOptions,
   UseRpcSubscriptionReturn,
+  UseAllSensorsLive,
   UseSensorReturn,
   UseSensorsReturn,
   UseSensorsTypedReturn,

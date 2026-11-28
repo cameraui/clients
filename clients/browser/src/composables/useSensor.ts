@@ -1505,6 +1505,11 @@ export interface UseSensorsReturn {
   error: Ref<Error | undefined>;
 }
 
+export interface UseAllSensorsLive {
+  sensorIds?: MaybeRefOrGetter<readonly string[]>;
+  cameraIds?: MaybeRefOrGetter<readonly string[]>;
+}
+
 export interface UseSensorTypedReturn<T extends ReactiveSensor<any> = ReactiveSensor<any>> {
   sensor: ShallowRef<T | undefined>;
   isLoading: ComputedRef<boolean>;
@@ -1520,14 +1525,14 @@ export interface UseSensorsTypedReturn<T extends ReactiveSensor<any> = ReactiveS
 interface SensorComposableState {
   acquired: boolean;
   cachedManager: InternalSensorManager | undefined;
-  liveScope: string | undefined;
+  liveScopes: Set<string>;
 }
 
 function createSensorComposableState(): SensorComposableState {
   return {
     acquired: false,
     cachedManager: undefined,
-    liveScope: undefined,
+    liveScopes: new Set(),
   };
 }
 
@@ -1541,7 +1546,7 @@ async function ensureSensorManager(
   isConnected: boolean,
   isLoading: Ref<boolean>,
   error: Ref<Error | undefined>,
-  liveScope: string,
+  liveScopes: readonly string[],
 ): Promise<ReactiveSensorManager | undefined> {
   // a short drop clears rpc but keeps isConnected, the manager's calls wait for the link
   if (!isConnected) return undefined;
@@ -1555,10 +1560,10 @@ async function ensureSensorManager(
       // with the context the cached manager follows the current client across an endpoint swap
       state.cachedManager = acquireSharedManager(cameraUi).manager;
       state.acquired = true;
-      state.liveScope = undefined;
+      state.liveScopes = new Set();
     }
-    // before init, so the first load subscribes the held scope right away
-    holdLiveScope(state, liveScope);
+    // before init, so the first load subscribes the held scopes right away
+    holdLiveScopes(state, liveScopes);
 
     await state.cachedManager?.ensureInitialized();
     // sensors the hold just made live get their values with this snapshot
@@ -1586,22 +1591,26 @@ function holdsCachedManager(state: SensorComposableState): boolean {
   return state.acquired && sensorManagerCache.get(GLOBAL_SENSOR_MANAGER_KEY)?.manager === state.cachedManager;
 }
 
-function holdLiveScope(state: SensorComposableState, liveScope: string): void {
-  if (state.liveScope === liveScope) return;
-  state.cachedManager?.retainLive(liveScope);
-  if (state.liveScope) state.cachedManager?.releaseLive(state.liveScope);
-  state.liveScope = liveScope;
+function holdLiveScopes(state: SensorComposableState, liveScopes: readonly string[]): void {
+  const next = new Set(liveScopes);
+  for (const scope of next) {
+    if (!state.liveScopes.has(scope)) state.cachedManager?.retainLive(scope);
+  }
+  for (const scope of state.liveScopes) {
+    if (!next.has(scope)) state.cachedManager?.releaseLive(scope);
+  }
+  state.liveScopes = next;
 }
 
 function cleanupSensorComposable(state: SensorComposableState): void {
   // after clearSensorCache the reference belongs to a closed manager, releasing it would drop a newer one
   if (holdsCachedManager(state)) {
-    if (state.liveScope) state.cachedManager?.releaseLive(state.liveScope);
+    for (const scope of state.liveScopes) state.cachedManager?.releaseLive(scope);
     releaseSharedManager(state.cachedManager);
   }
   state.acquired = false;
   state.cachedManager = undefined;
-  state.liveScope = undefined;
+  state.liveScopes = new Set();
 }
 
 export function useSensorById(camera: CameraIdentifier, sensorId: MaybeRefOrGetter<string | undefined>): UseSensorReturn {
@@ -1623,7 +1632,7 @@ export function useSensorById(camera: CameraIdentifier, sensorId: MaybeRefOrGett
     [isConnected, () => extractCameraId(toValue(camera)), () => toValue(sensorId)],
     async ([connected, camId, senId]) => {
       if (connected && camId && senId) {
-        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, sensorLiveScope(senId));
+        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [sensorLiveScope(senId)]);
         sensor.value = resolveSensor();
         initialLoadDone.value = true;
       } else {
@@ -1670,7 +1679,7 @@ export function useSensorByType(camera: CameraIdentifier, sensorType: MaybeRefOr
     [isConnected, () => extractCameraId(toValue(camera)), () => toValue(sensorType)],
     async ([connected, camId]) => {
       if (connected && camId) {
-        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, cameraLiveScope(camId));
+        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
         sensor.value = resolveSensor();
         initialLoadDone.value = true;
       } else {
@@ -1711,7 +1720,7 @@ export function useSensorsByType(camera: CameraIdentifier, sensorType: MaybeRefO
     [isConnected, () => extractCameraId(toValue(camera)), () => toValue(sensorType)],
     async ([connected, camId, type]) => {
       if (connected && camId) {
-        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, cameraLiveScope(camId));
+        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
         cachedManager.value = manager;
         sensorsRef.value = manager ? sensorsForCamera(manager, camId).filter((s) => s.type === type) : [];
         initialLoadDone.value = true;
@@ -1756,7 +1765,7 @@ export function useSensors(camera: CameraIdentifier): UseSensorsReturn {
     [isConnected, () => extractCameraId(toValue(camera))],
     async ([connected, camId]) => {
       if (connected && camId) {
-        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, cameraLiveScope(camId));
+        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
         cachedManager.value = manager;
         sensorsRef.value = manager ? sensorsForCamera(manager, camId) : [];
         initialLoadDone.value = true;
@@ -1786,7 +1795,7 @@ export function useSensors(camera: CameraIdentifier): UseSensorsReturn {
   return { sensors, isLoading: computed(() => _isLoading.value || !initialLoadDone.value), error };
 }
 
-export function useAllSensors(): UseSensorsReturn {
+export function useAllSensors(live?: UseAllSensorsLive): UseSensorsReturn {
   const cameraUi = useCameraUi();
   const { isConnected } = cameraUi;
   const cachedManager = shallowRef<ReactiveSensorManager | undefined>();
@@ -1795,11 +1804,17 @@ export function useAllSensors(): UseSensorsReturn {
   const error = ref<Error | undefined>();
   const state = createSensorComposableState();
 
+  // the previous list comes back unchanged, so the same ids do not refresh the holds
+  const liveScopes = computed<readonly string[]>((previous) => {
+    const next = live ? [...(toValue(live.sensorIds) ?? []).map(sensorLiveScope), ...(toValue(live.cameraIds) ?? []).map(cameraLiveScope)] : [ALL_LIVE_SCOPE];
+    return previous && sameList(previous, next) ? previous : next;
+  });
+
   watch(
-    [isConnected],
-    async ([connected]) => {
+    [isConnected, liveScopes],
+    async ([connected, scopes]) => {
       if (connected) {
-        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, ALL_LIVE_SCOPE);
+        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, scopes);
         initialLoadDone.value = true;
       } else {
         cleanupSensorComposable(state);
@@ -1853,7 +1868,7 @@ function useTypedSensor<T extends ReactiveSensor<any>>(
     [isConnected, () => extractCameraId(toValue(camera)), () => toValue(preferredPluginId)],
     async ([connected, camId]) => {
       if (connected && camId) {
-        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, cameraLiveScope(camId));
+        cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
         sensor.value = resolveSensor();
         initialLoadDone.value = true;
       } else {
@@ -1921,7 +1936,7 @@ export function useClassifierSensors(camera: CameraIdentifier): UseSensorsTypedR
     [isConnected, () => extractCameraId(toValue(camera))],
     async ([connected, camId]) => {
       if (connected && camId) {
-        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, cameraLiveScope(camId));
+        const manager = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
         cachedManager.value = manager;
         sensorsRef.value = (manager ? sensorsForCamera(manager, camId).filter((s) => s.type === SensorType.Classifier) : []) as unknown as ReactiveClassifierSensor[];
         initialLoadDone.value = true;

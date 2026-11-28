@@ -146,6 +146,7 @@ export type {
   SensorRefreshedState,
   SensorRegistryRPC,
   StoredSensorData,
+  UseAllSensorsLive,
   UseSensorReturn,
   UseSensorsReturn,
   UseSensorsTypedReturn,
