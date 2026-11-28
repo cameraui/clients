@@ -51,7 +51,7 @@
     "@vue/eslint-config-typescript": "^14.9.0",
     "@vue/language-core": "^3.3.14",
     "@vue/tsconfig": "^0.9.1",
-    "@vueuse/core": "^15.0.0",
+    "@vueuse/core": "^15.1.0",
     "@webgpu/types": "^0.1.74",
     "eslint": "9.39.2",
     "eslint-plugin-vue": "^10.12.1",
