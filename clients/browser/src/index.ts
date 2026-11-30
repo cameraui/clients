@@ -187,7 +187,7 @@ export type {
   WriteFallbackReason,
 } from './composables/index.js';
 
-export { createActivityMode, restartConnectedStreams, STREAM_CONFIG } from './streaming/index.js';
+export { createActivityMode, restartConnectedStreams, setAudioSessionUse, STREAM_CONFIG } from './streaming/index.js';
 export type {
   ActiveStreamingMode,
   ActivityMode,

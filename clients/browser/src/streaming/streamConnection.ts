@@ -7,6 +7,7 @@ import { computed, effectScope, ref, shallowRef, toValue, watch } from 'vue';
 import { useCameraUi } from '../composables/useCameraUi.js';
 import { DEFAULT_TAB_PAUSE_MS, useTabVisibility } from '../composables/useTabVisibility.js';
 import { createSourceName } from '../server/index.js';
+import { setAudioSessionUse } from './audioSession.js';
 import { STREAM_CONFIG } from './config.js';
 import { createMJPEGHandler, isJpegFrame } from './mjpeg.js';
 import { chaseLiveEdge, createMSEHandler, playVideo } from './mse.js';
@@ -214,6 +215,15 @@ export class StreamConnection implements ReactiveStream {
     });
 
     this.scope.run(() => {
+      watch(
+        [this.status, this.muted],
+        ([status, muted]) => {
+          const streaming = status !== 'idle' && status !== 'closed' && status !== 'unsupported';
+          setAudioSessionUse(this, streaming ? (muted ? 'quiet' : 'audible') : undefined);
+        },
+        { immediate: true, flush: 'sync' },
+      );
+
       const { onTabPaused, onTabVisible } = useTabVisibility();
       // a stalled reader of a hidden page holds the shared tunnel window for every other remote viewer
       const hiddenStopDelay = this.stopsWhenHidden ? 0 : DEFAULT_TAB_PAUSE_MS;
@@ -592,6 +602,7 @@ export class StreamConnection implements ReactiveStream {
 
     this.stop();
     this.scope.stop();
+    setAudioSessionUse(this, undefined);
   }
 
   public restart(): Promise<void> {

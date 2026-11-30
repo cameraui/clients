@@ -1,4 +1,5 @@
 export { createActivityMode } from './activityMode.js';
+export { setAudioSessionUse } from './audioSession.js';
 export { STREAM_CONFIG } from './config.js';
 
 export { createStreamConnection, StreamConnection } from './streamConnection.js';

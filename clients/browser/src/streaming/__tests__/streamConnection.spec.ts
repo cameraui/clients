@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, ref } from 'vue';
 
+import { setAudioSessionUse } from '../audioSession.js';
 import { STREAM_CONFIG } from '../config.js';
 import { StreamConnection } from '../streamConnection.js';
 import { canPlayH265, reportH265DecodeFailure } from '../utils.js';
@@ -35,6 +36,7 @@ const tab = vi.hoisted(() => ({
 }));
 
 vi.mock('../../composables/useCameraUi.js', () => ({ useCameraUi: () => ctx }));
+vi.mock('../audioSession.js', () => ({ setAudioSessionUse: vi.fn() }));
 vi.mock('../../server/index.js', () => ({ createSourceName: (camera: string, source: string) => `${camera}_${source}` }));
 vi.mock('../utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils.js')>();
@@ -733,6 +735,21 @@ describe('StreamConnection stop', () => {
 
     expect(conn.status.value).toBe('closed');
     expect(conn.isPlaying.value).toBe(false);
+    scope.stop();
+  });
+});
+
+describe('StreamConnection audio session', () => {
+  it('holds the session quietly while muted and lets go when destroyed', async () => {
+    const { conn, scope } = setup();
+    await conn.start();
+    expect(setAudioSessionUse).toHaveBeenLastCalledWith(conn, 'quiet');
+
+    conn.setMuted(false);
+    expect(setAudioSessionUse).toHaveBeenLastCalledWith(conn, 'audible');
+
+    conn.destroy();
+    expect(setAudioSessionUse).toHaveBeenLastCalledWith(conn, undefined);
     scope.stop();
   });
 });
