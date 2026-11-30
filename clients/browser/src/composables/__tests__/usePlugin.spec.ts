@@ -445,3 +445,42 @@ describe('usePlugin across connection drops', () => {
     stop();
   });
 });
+
+describe('usePlugin withTimeout', () => {
+  it('builds one proxy with the timeout on the main client and leaves the plain proxy alone', async () => {
+    const main = fakeClient('main');
+    const { result, stop } = inContext(main.client, undefined);
+    await flush();
+
+    const slow = result.withTimeout(60_000);
+    expect(slow).toBeDefined();
+    expect(result.withTimeout(60_000)).toBe(slow);
+    expect(result.plugin.value).not.toBe(slow);
+    expect(await (slow as unknown as PreviewPlugin).nvrPreviewFrames()).toBe('main');
+
+    const pluginCalls = main.createProxy.mock.calls.filter(([namespace]) => !namespace.includes('core'));
+    expect(pluginCalls).toHaveLength(2);
+    expect(pluginCalls[0]).toHaveLength(1);
+    expect(pluginCalls[1][1]).toEqual({ timeout: 60_000 });
+    stop();
+  });
+
+  it('keeps the bulk lane of the instance', async () => {
+    const main = fakeClient('main');
+    const bulk = fakeClient('bulk');
+    const { result, stop } = inContext(main.client, shallowRef(bulk.client), { lane: 'bulk' });
+    await flush();
+
+    expect(await (result.withTimeout(60_000) as unknown as PreviewPlugin).nvrPreviewFrames()).toBe('bulk');
+    expect(bulk.createProxy).toHaveBeenCalledWith(expect.any(String), { timeout: 60_000 });
+    stop();
+  });
+
+  it('has nothing to hand out before the plugin is loaded', () => {
+    const main = fakeClient('main');
+    const { result, stop } = inContext(main.client, undefined);
+
+    expect(result.withTimeout(60_000)).toBeUndefined();
+    stop();
+  });
+});

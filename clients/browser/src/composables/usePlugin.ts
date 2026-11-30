@@ -23,6 +23,7 @@ export interface UsePluginReturn {
   isLoading: ComputedRef<boolean>;
   error: Ref<Error | undefined>;
   refresh: () => Promise<void>;
+  withTimeout: (timeout: number) => Promisify<BasePlugin & PluginInterfaces> | undefined;
 }
 
 interface CachedPlugin {
@@ -30,7 +31,7 @@ interface CachedPlugin {
   contract: PluginContract | undefined;
   namespace: string;
   client: RPCClient;
-  bulkProxy?: Promisify<BasePlugin & PluginInterfaces>;
+  variants?: Map<string, Promisify<BasePlugin & PluginInterfaces>>;
 }
 
 interface HostPluginInfo {
@@ -173,6 +174,7 @@ function createLaneProxy(
   namespace: string,
   main: Promisify<BasePlugin & PluginInterfaces>,
   lane: Readonly<ShallowRef<RPCClient | undefined>>,
+  timeout: number | undefined,
 ): Promisify<BasePlugin & PluginInterfaces> {
   const proxies = new WeakMap<RPCClient, Promisify<BasePlugin & PluginInterfaces>>();
   return new Proxy(main, {
@@ -181,7 +183,7 @@ function createLaneProxy(
       if (!client) return Reflect.get(main, prop);
       let proxy = proxies.get(client);
       if (!proxy) {
-        proxy = client.createProxy<BasePlugin & PluginInterfaces>(namespace);
+        proxy = client.createProxy<BasePlugin & PluginInterfaces>(namespace, { timeout });
         proxies.set(client, proxy);
       }
       const member: unknown = Reflect.get(proxy, prop);
@@ -285,11 +287,23 @@ export function usePlugin(pluginName: MaybeRefOrGetter<string>, options: UsePlug
     scheduleRetry(name);
   }
 
+  function proxyFor(cached: CachedPlugin, timeout?: number): Promisify<BasePlugin & PluginInterfaces> {
+    if (!lane && timeout === undefined) return cached.proxy;
+    const key = `${options.lane ?? 'main'}:${timeout ?? ''}`;
+    cached.variants ??= new Map();
+    let proxy = cached.variants.get(key);
+    if (!proxy) {
+      const main = timeout === undefined ? cached.proxy : cached.client.createProxy<BasePlugin & PluginInterfaces>(cached.namespace, { timeout });
+      proxy = lane ? createLaneProxy(cached.namespace, main, lane, timeout) : main;
+      cached.variants.set(key, proxy);
+    }
+    return proxy;
+  }
+
   function adopt(name: string, cached: CachedPlugin): void {
     currentPluginName = name;
     heldPlugin = cached;
-    if (lane) cached.bulkProxy ??= createLaneProxy(cached.namespace, cached.proxy, lane);
-    plugin.value = lane ? cached.bulkProxy : cached.proxy;
+    plugin.value = proxyFor(cached);
     contract.value = cached.contract;
     error.value = undefined;
     stopRetry(name);
@@ -421,6 +435,10 @@ export function usePlugin(pluginName: MaybeRefOrGetter<string>, options: UsePlug
     await loadPlugin(name);
   }
 
+  function withTimeout(timeout: number): Promisify<BasePlugin & PluginInterfaces> | undefined {
+    return plugin.value && heldPlugin ? proxyFor(heldPlugin, timeout) : undefined;
+  }
+
   const resetInstance = (): void => {
     if (!currentPluginName) return;
     plugin.value = undefined;
@@ -479,5 +497,6 @@ export function usePlugin(pluginName: MaybeRefOrGetter<string>, options: UsePlug
     isLoading: computed(() => _isLoading.value || !initialLoadDone.value),
     error,
     refresh,
+    withTimeout,
   };
 }
