@@ -220,6 +220,7 @@ export interface ReactiveSensor<TProperties extends object = Record<string, unkn
   readonly nativeId?: string;
   readonly pluginId: string;
   readonly boundCameraId?: string;
+  readonly requiresFrames: boolean;
   readonly assignedCameraIds: Ref<string[]>;
   readonly roomId: Ref<string | undefined>;
   readonly exposed: Ref<boolean>;
@@ -801,7 +802,8 @@ function sameIdentity(sensor: ReactiveSensor, data: StoredSensorData): boolean {
     sensor.name === data.name &&
     sensor.pluginId === data.pluginId &&
     sensor.nativeId === data.nativeId &&
-    sensor.boundCameraId === data.boundCameraId
+    sensor.boundCameraId === data.boundCameraId &&
+    sensor.requiresFrames === (data.requiresFrames ?? false)
   );
 }
 
@@ -891,6 +893,7 @@ function createReactiveSensor(data: StoredSensorData, state: SensorRefreshedStat
     nativeId: data.nativeId,
     pluginId: data.pluginId,
     boundCameraId: data.boundCameraId,
+    requiresFrames: data.requiresFrames ?? false,
     assignedCameraIds,
     roomId,
     exposed,
@@ -1835,19 +1838,16 @@ export function useAllSensors(live?: UseAllSensorsLive): UseSensorsReturn {
   return { sensors, isLoading: computed(() => _isLoading.value || !initialLoadDone.value), error };
 }
 
-function pickSensorOfType(sensors: ReactiveSensor[], sensorType: SensorType, preferredPluginId?: string): ReactiveSensor | undefined {
-  const typed = sensors.filter((sensor) => sensor.type === sensorType);
-  if (preferredPluginId) {
-    const preferred = typed.find((sensor) => sensor.pluginId === preferredPluginId);
-    if (preferred) return preferred;
-  }
-  return typed[0];
+function pickSensorOfType(sensors: ReactiveSensor[], sensorType: SensorType, sensorId: string | null | undefined): ReactiveSensor | undefined {
+  // null: the camera uses none of this type
+  if (sensorId === null) return undefined;
+  return sensors.find((sensor) => sensor.type === sensorType && (sensorId === undefined || sensor.id === sensorId));
 }
 
 function useTypedSensor<T extends ReactiveSensor<any>>(
   camera: CameraIdentifier,
   sensorType: SensorType,
-  preferredPluginId?: MaybeRefOrGetter<string | undefined>,
+  sensorId?: MaybeRefOrGetter<string | null | undefined>,
 ): UseSensorTypedReturn<T> {
   const cameraUi = useCameraUi();
   const { isConnected } = cameraUi;
@@ -1861,11 +1861,11 @@ function useTypedSensor<T extends ReactiveSensor<any>>(
   function resolveSensor(): T | undefined {
     const camId = extractCameraId(toValue(camera));
     if (!cachedManager.value || !camId) return undefined;
-    return pickSensorOfType(sensorsForCamera(cachedManager.value, camId), sensorType, toValue(preferredPluginId)) as T | undefined;
+    return pickSensorOfType(sensorsForCamera(cachedManager.value, camId), sensorType, toValue(sensorId)) as T | undefined;
   }
 
   watch(
-    [isConnected, () => extractCameraId(toValue(camera)), () => toValue(preferredPluginId)],
+    [isConnected, () => extractCameraId(toValue(camera)), () => toValue(sensorId)],
     async ([connected, camId]) => {
       if (connected && camId) {
         cachedManager.value = await ensureSensorManager(state, cameraUi, connected, _isLoading, error, [cameraLiveScope(camId)]);
@@ -1895,31 +1895,28 @@ function useTypedSensor<T extends ReactiveSensor<any>>(
   return { sensor: sensor as ShallowRef<T | undefined>, isLoading: computed(() => _isLoading.value || !initialLoadDone.value), error };
 }
 
-export function useMotionSensor(camera: CameraIdentifier, preferredPluginId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveMotionSensor> {
-  return useTypedSensor<ReactiveMotionSensor>(camera, SensorType.Motion, preferredPluginId);
+export function useMotionSensor(camera: CameraIdentifier, sensorId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveMotionSensor> {
+  return useTypedSensor<ReactiveMotionSensor>(camera, SensorType.Motion, sensorId);
 }
 
-export function useObjectSensor(camera: CameraIdentifier, preferredPluginId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveObjectSensor> {
-  return useTypedSensor<ReactiveObjectSensor>(camera, SensorType.Object, preferredPluginId);
+export function useObjectSensor(camera: CameraIdentifier, sensorId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveObjectSensor> {
+  return useTypedSensor<ReactiveObjectSensor>(camera, SensorType.Object, sensorId);
 }
 
-export function useFaceSensor(camera: CameraIdentifier, preferredPluginId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveFaceSensor> {
-  return useTypedSensor<ReactiveFaceSensor>(camera, SensorType.Face, preferredPluginId);
+export function useFaceSensor(camera: CameraIdentifier, sensorId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveFaceSensor> {
+  return useTypedSensor<ReactiveFaceSensor>(camera, SensorType.Face, sensorId);
 }
 
-export function useLicensePlateSensor(
-  camera: CameraIdentifier,
-  preferredPluginId?: MaybeRefOrGetter<string | undefined>,
-): UseSensorTypedReturn<ReactiveLicensePlateSensor> {
-  return useTypedSensor<ReactiveLicensePlateSensor>(camera, SensorType.LicensePlate, preferredPluginId);
+export function useLicensePlateSensor(camera: CameraIdentifier, sensorId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveLicensePlateSensor> {
+  return useTypedSensor<ReactiveLicensePlateSensor>(camera, SensorType.LicensePlate, sensorId);
 }
 
-export function useAudioSensor(camera: CameraIdentifier, preferredPluginId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveAudioSensor> {
-  return useTypedSensor<ReactiveAudioSensor>(camera, SensorType.Audio, preferredPluginId);
+export function useAudioSensor(camera: CameraIdentifier, sensorId?: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactiveAudioSensor> {
+  return useTypedSensor<ReactiveAudioSensor>(camera, SensorType.Audio, sensorId);
 }
 
-export function usePTZControl(camera: CameraIdentifier): UseSensorTypedReturn<ReactivePTZControl> {
-  return useTypedSensor<ReactivePTZControl>(camera, SensorType.PTZ);
+export function usePTZControl(camera: CameraIdentifier, sensorId: MaybeRefOrGetter<string | undefined>): UseSensorTypedReturn<ReactivePTZControl> {
+  return useTypedSensor<ReactivePTZControl>(camera, SensorType.PTZ, () => toValue(sensorId) ?? null);
 }
 
 export function useClassifierSensors(camera: CameraIdentifier): UseSensorsTypedReturn<ReactiveClassifierSensor> {
