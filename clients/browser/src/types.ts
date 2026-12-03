@@ -3,6 +3,7 @@ import type { Camera, CameraSource, CoreManager as ICoreManager, ProbeConfig, Pr
 import type { ConnectionTarget } from '@camera.ui/transport';
 import type { WsTransport } from '@camera.ui/transport/transports/ws';
 import type { ComputedRef, Ref, ShallowRef } from 'vue';
+import type { CameraActivity } from './server/index.js';
 
 export * from '@camera.ui/sdk';
 export * from '@camera.ui/sdk/internal';
@@ -76,10 +77,13 @@ export interface ReactiveCameraDevice {
   readonly snapshot: ShallowRef<ArrayBuffer | undefined>;
   readonly snapshotLoading: Ref<boolean>;
 
+  readonly activity: Readonly<ShallowRef<CameraActivity>>;
+
   fetchSnapshot: (sourceId?: string, forceNew?: boolean) => Promise<ArrayBuffer | undefined>;
   probeStream: (sourceId?: string, probeConfig?: ProbeConfig, refresh?: boolean) => Promise<ProbeStream | undefined>;
   streamUrl: (sourceId: string) => Promise<string | undefined>;
   refreshStates: () => Promise<void>;
+  retainActivity: () => () => void;
   reconnect: () => Promise<void>;
   close: () => Promise<void>;
 }

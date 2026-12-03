@@ -62,6 +62,7 @@ export {
   isReactiveValveControl,
   isReactiveVibrationSensor,
   isReactiveWaterHeaterControl,
+  NO_CAMERA_ACTIVITY,
   refreshClientSubscriptions,
   releaseSensorManager,
   resetClientState,
@@ -70,6 +71,7 @@ export {
   setNativeFullscreen,
   useAllSensors,
   useAudioSensor,
+  useCameraActivity,
   useCameraById,
   useCameraStorage,
   useCameraStream,
@@ -207,6 +209,7 @@ export type { Status as NatsStatus, RPCClient } from '@camera.ui/rpc';
 
 export { NamespaceManager } from './server/index.js';
 export type {
+  CameraActivity,
   CameraDeviceInterface,
   CameraNamespaces,
   CoreManagerInterface,

@@ -4,6 +4,7 @@ import { computed, effectScope, ref, shallowRef } from 'vue';
 import { NamespaceManager } from '../server/index.js';
 import { createRetryTimer } from '../utils/createRetryTimer.js';
 import { liveBulkClient, markBulkDead, probeBulkClient } from './bulkLane.js';
+import { NO_CAMERA_ACTIVITY } from './useCameraActivity.js';
 import { isLinkSettling, isLocalNoResponders, rpcCall } from './useRpc.js';
 import {
   endSnapshotRefresh,
@@ -21,6 +22,7 @@ import type { RPCClient } from '@camera.ui/rpc';
 import type { Camera, CameraInput, CameraSource, ProbeConfig, ProbeStream } from '@camera.ui/sdk';
 import type { ShallowRef } from 'vue';
 import type {
+  CameraActivity,
   CameraDeviceInterface,
   CameraDeviceListenerMessagePayload,
   CameraNamespaces,
@@ -59,6 +61,7 @@ interface FetchedSnapshot {
 const NOT_MODIFIED = 'not-modified';
 const CLOCK_SAMPLE_MAX_MS = 5_000;
 const PUSH_WAIT_MS = 2_000;
+const ACTIVITY_RELEASE_DELAY_MS = 1_000;
 
 const snapshotWithMetaSupport = new WeakMap<RPCClient, boolean>();
 const sensorEventFanouts = new WeakMap<RPCClient, SensorEventFanout>();
@@ -92,6 +95,10 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
   let sensorRefreshQueued = false;
   let picturesPaused = false;
   let canPausePictures = false;
+  let activityHolds = 0;
+  let activityRun = 0;
+  let activityRelease: ReturnType<typeof setTimeout> | undefined;
+  let closeActivity: (() => void) | undefined;
   const visibilityScope = effectScope(true);
 
   const camera = shallowRef(initialCamera);
@@ -100,6 +107,7 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
   const snapshot = shallowRef<ArrayBuffer | undefined>(getSnapshot(initialCamera._id));
 
   const snapshotLoading = ref(false);
+  const activity = shallowRef<CameraActivity>(NO_CAMERA_ACTIVITY);
   const sensorStates = ref<Record<string, SensorRefreshedState>>({});
 
   const unsubscribeSnapshot = subscribeSnapshot(initialCamera._id, () => {
@@ -403,6 +411,51 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
 
     // a hidden tab catches up on the way back
     if (!picturesPaused) await refreshStates();
+    await followActivity();
+  }
+
+  function retainActivity(): () => void {
+    activityHolds++;
+    if (activityRelease) {
+      clearTimeout(activityRelease);
+      activityRelease = undefined;
+    } else if (activityHolds === 1) {
+      followActivity().catch(() => scheduleReconnect());
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activityHolds--;
+      if (activityHolds > 0) return;
+      // a view switch remounts its cards, they pick the running subscription up again
+      activityRelease = setTimeout(stopActivity, ACTIVITY_RELEASE_DELAY_MS);
+    };
+  }
+
+  async function followActivity(): Promise<void> {
+    stopActivity();
+    if (activityHolds === 0 || closed) return;
+    const run = activityRun;
+    const off = await rpcCall(rpcRef, (client) =>
+      client.createProxy<CameraDeviceInterface>(cameraNamespaces.cameraControllerRpc).onActivity((next) => {
+        if (run === activityRun) activity.value = next;
+      }),
+    );
+    if (run !== activityRun || closed) {
+      off();
+      return;
+    }
+    closeActivity = off;
+  }
+
+  function stopActivity(): void {
+    clearTimeout(activityRelease);
+    activityRelease = undefined;
+    activityRun++;
+    closeActivity?.();
+    closeActivity = undefined;
+    activity.value = NO_CAMERA_ACTIVITY;
   }
 
   function followPictures(follow: boolean): void {
@@ -457,6 +510,7 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     closeSensorSubscription?.();
     closeSensorSubscription = undefined;
 
+    stopActivity();
     unsubscribeSnapshot();
   }
 
@@ -523,10 +577,12 @@ export async function createReactiveCameraDevice(rpcOrContext: RPCClient | React
     camera,
     snapshot,
     snapshotLoading,
+    activity,
     fetchSnapshot: fetchSnapshotFn,
     probeStream: probeStreamFn,
     streamUrl,
     refreshStates,
+    retainActivity,
     reconnect,
     close,
   };

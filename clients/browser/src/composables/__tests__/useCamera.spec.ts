@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { shallowRef } from 'vue';
+import { effectScope, shallowRef } from 'vue';
 
 import { createReactiveCameraDevice } from '../useCamera.js';
+import { NO_CAMERA_ACTIVITY, useCameraActivity } from '../useCameraActivity.js';
 import { markLinkRestored } from '../useRpc.js';
 
 import type { RPCClient } from '@camera.ui/rpc';
 import type { Camera } from '@camera.ui/sdk';
+import type { CameraActivity } from '../../server/index.js';
 
 const CAMERA = { _id: 'cam-1', name: 'Front', sources: [{ _id: 'src-1', role: 'high-resolution' }] } as unknown as Camera;
 
@@ -557,5 +559,95 @@ describe('createReactiveCameraDevice state refresh', () => {
     expect(controller.refreshStates).toHaveBeenCalledTimes(2);
     expect(device.connected.value).toBe(false);
     await device.close();
+  });
+});
+
+describe('createReactiveCameraDevice activity', () => {
+  const PERSON: CameraActivity = { motion: true, objects: ['person'], attributes: [] };
+
+  function activityController() {
+    const { client, controller } = fakeController();
+    const feeds: { callback: (activity: CameraActivity) => void; stop: ReturnType<typeof vi.fn> }[] = [];
+    const onActivity = vi.fn(async (callback: (activity: CameraActivity) => void) => {
+      const stop = vi.fn();
+      feeds.push({ callback, stop });
+      return stop;
+    });
+    Object.assign(controller, { onActivity });
+    return { client, onActivity, feeds };
+  }
+
+  it('subscribes once for every card that holds it and shows what the server sends', async () => {
+    const { client, onActivity, feeds } = activityController();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(client) }, CAMERA);
+    const scope = effectScope();
+    const [first, second] = scope.run(() => [useCameraActivity(device), useCameraActivity(shallowRef(device))])!;
+    await vi.advanceTimersByTimeAsync(0);
+
+    feeds[0].callback(PERSON);
+
+    expect(onActivity).toHaveBeenCalledTimes(1);
+    expect(first.value).toEqual(PERSON);
+    expect(second.value).toEqual(PERSON);
+    scope.stop();
+  });
+
+  it('keeps the subscription through a quick remount and ends it after the hold', async () => {
+    const { client, onActivity, feeds } = activityController();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(client) }, CAMERA);
+    device.retainActivity()();
+    await vi.advanceTimersByTimeAsync(500);
+    const release = device.retainActivity();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(onActivity).toHaveBeenCalledTimes(1);
+    expect(feeds[0].stop).not.toHaveBeenCalled();
+
+    feeds[0].callback(PERSON);
+    release();
+    release();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(feeds[0].stop).toHaveBeenCalledTimes(1);
+    expect(device.activity.value).toEqual(NO_CAMERA_ACTIVITY);
+  });
+
+  it('subscribes again on a reconnect while held, not once nobody holds it', async () => {
+    const { client, onActivity, feeds } = activityController();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(client) }, CAMERA);
+    const release = device.retainActivity();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await settle(device.reconnect());
+    expect(onActivity).toHaveBeenCalledTimes(2);
+    expect(feeds[0].stop).toHaveBeenCalledTimes(1);
+
+    release();
+    await settle(device.reconnect());
+    expect(onActivity).toHaveBeenCalledTimes(2);
+    expect(feeds[1].stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a late callback of a subscription that was already replaced', async () => {
+    const { client, feeds } = activityController();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(client) }, CAMERA);
+    device.retainActivity();
+    await vi.advanceTimersByTimeAsync(0);
+    await settle(device.reconnect());
+
+    feeds[0].callback(PERSON);
+
+    expect(device.activity.value).toEqual(NO_CAMERA_ACTIVITY);
+  });
+
+  it('ends the subscription when the camera closes', async () => {
+    const { client, feeds } = activityController();
+    const device = await createReactiveCameraDevice({ rpc: shallowRef(client) }, CAMERA);
+    device.retainActivity();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await device.close();
+
+    expect(feeds[0].stop).toHaveBeenCalledTimes(1);
   });
 });

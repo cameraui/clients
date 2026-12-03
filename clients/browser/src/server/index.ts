@@ -20,6 +20,7 @@ export {
 
 export type { CoreManagerInterface } from '../../../../externals/camera.ui/server/src/rpc/interfaces/core.js';
 export type {
+  CameraActivity,
   CameraDeviceInterface,
   CameraDeviceListenerMessagePayload,
   DeviceManagerInterface,

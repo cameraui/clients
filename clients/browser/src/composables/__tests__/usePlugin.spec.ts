@@ -25,7 +25,7 @@ function fakeClient(lane: string) {
     refreshStates: async () => ({ camera: CAMERA, cameraState: true, frameWorkerState: false, sensorStates: {} }),
     snapshotWithMeta: vi.fn(async (): Promise<unknown> => ({ data: new Uint8Array([0xff, 0xd8, 1]).buffer, ageMs: 0 })),
   };
-  const createProxy = vi.fn((namespace: string) => {
+  const createProxy = vi.fn((namespace: string, _options?: { timeout?: number }) => {
     if (namespace.includes('core')) {
       return { getPlugin: async () => ({ id: 'nvr-id', running: true }) };
     }

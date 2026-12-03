@@ -1,5 +1,6 @@
 export { refreshClientSubscriptions, resetClientState } from './resetClientState.js';
 export { createReactiveCameraDevice } from './useCamera.js';
+export { NO_CAMERA_ACTIVITY, useCameraActivity } from './useCameraActivity.js';
 export { clearCameraCache, useCameraById } from './useCameraById.js';
 export { useCameraStream } from './useCameraStream.js';
 export { useCameraUi } from './useCameraUi.js';
