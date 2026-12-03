@@ -76,7 +76,7 @@
     "unplugin-dts": "^1.1.2",
     "updates": "^20.0.2",
     "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "@vue/language-core": "$@vue/language-core"

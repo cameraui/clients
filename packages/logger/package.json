@@ -44,7 +44,7 @@
     "unplugin-dts": "^1.1.2",
     "updates": "^20.0.2",
     "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "bugs": {
     "url": "https://github.com/cameraui/clients/issues"
