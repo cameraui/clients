@@ -6,4 +6,4 @@ The camera.ui Node client: the same RPC contract as `@camera.ui/browser`, for No
 
 ---
 
-_Part of camera.ui, the local-first camera and NVR platform._
+_Part of [camera.ui](https://cameraui.com), the local-first camera and NVR platform._

@@ -7,4 +7,4 @@ The camera.ui browser client: Vue composables and reactive state for talking to 
 
 ---
 
-_Part of camera.ui, the local-first camera and NVR platform._
+_Part of [camera.ui](https://cameraui.com), the local-first camera and NVR platform._

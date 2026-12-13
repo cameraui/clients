@@ -7,4 +7,4 @@ The camera.ui transport layer: a framework-agnostic connection kernel with plugg
 
 ---
 
-_Part of camera.ui, the local-first camera and NVR platform._
+_Part of [camera.ui](https://cameraui.com), the local-first camera and NVR platform._
