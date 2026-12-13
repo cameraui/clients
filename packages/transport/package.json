@@ -64,7 +64,7 @@
     "@eslint/js": "9.39.4",
     "@stylistic/eslint-plugin": "5.10.0",
     "@typescript-eslint/parser": "^8.74.0",
-    "@vue/language-core": "^3.3.14",
+    "@vue/language-core": "^3.4.0",
     "eslint": "9.39.2",
     "globals": "^17.15.0",
     "jiti": "^2.7.0",
