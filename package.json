@@ -29,8 +29,8 @@
   "license": "MIT",
   "author": "seydx",
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "@vue/language-core": "^3.4.0",
+    "@types/node": "^26.6.12",
+    "@vue/language-core": "^3.4.1",
     "tsx": "^4.23.15",
     "typescript": "5.9.3",
     "updates": "^20.1.0"
