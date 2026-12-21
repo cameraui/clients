@@ -38,6 +38,7 @@ function fakeRpc(sensors: typeof SENSORS = SENSORS) {
   // viewers may not call it, so the client never should
   const getSensorState = vi.fn(async (_sensorId: string): Promise<unknown> => undefined);
   const updateValue = vi.fn(async (_property: string, _value: unknown): Promise<void> => {});
+  const readsPrivateDetections = vi.fn(async (): Promise<boolean> => false);
   const failSubscribe = new Set<string>();
   const blockedSubscribe = new Map<string, Promise<void>>();
 
@@ -50,7 +51,7 @@ function fakeRpc(sensors: typeof SENSORS = SENSORS) {
       listeners.set(subject, set);
       return () => set.delete(cb);
     },
-    createProxy: () => ({ getSensors, getSensorStates, getSensorState, updateValue }),
+    createProxy: () => ({ getSensors, getSensorStates, getSensorState, updateValue, readsPrivateDetections }),
   } as unknown as RPCClient;
 
   function active(): number {
@@ -106,6 +107,7 @@ function fakeRpc(sensors: typeof SENSORS = SENSORS) {
     getSensorStates,
     getSensorState,
     updateValue,
+    readsPrivateDetections,
     failSubscribe,
     offline,
     active,
@@ -1162,5 +1164,36 @@ describe('sensor composables', () => {
     after.stop();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(rpc.active()).toBe(0);
+  });
+});
+
+describe('detections of a private camera', () => {
+  it('reach a client the server lets read them', async () => {
+    const rpc = fakeRpc();
+    rpc.readsPrivateDetections.mockResolvedValue(true);
+    const manager = createSensorManager(rpc.client);
+    await manager.ensureInitialized();
+
+    rpc.emit('sensor.*.private', { type: 'property:changed', data: { sensorId: 'motion-1', property: 'detected', value: true, timestamp: Date.now() } });
+
+    expect(rpc.subjects()).toContain('sensor.*.private');
+    expect(manager.sensors.value.find((s) => s.id === 'motion-1')?.properties.detected).toBe(true);
+    manager.close();
+  });
+
+  it('are not subscribed by a viewer or against a server without them', async () => {
+    const viewer = fakeRpc();
+    const viewerManager = createSensorManager(viewer.client);
+    await viewerManager.ensureInitialized();
+
+    const older = fakeRpc();
+    older.readsPrivateDetections.mockRejectedValue(new Error('no responders'));
+    const olderManager = createSensorManager(older.client);
+    await olderManager.ensureInitialized();
+
+    expect(viewer.subjects()).not.toContain('sensor.*.private');
+    expect(older.subjects()).not.toContain('sensor.*.private');
+    viewerManager.close();
+    olderManager.close();
   });
 });

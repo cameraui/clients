@@ -178,6 +178,7 @@ export interface SensorRegistryRPC {
   getSensorRpc(sensorId: string): StoredSensorData | undefined;
   getSensorState(sensorId: string): SensorRefreshedState;
   getSensorStates(): Record<string, SensorRefreshedState>;
+  readsPrivateDetections(): boolean;
   getPropertyValue(sensorId: string, property: string): unknown;
   getAllPropertyValues(sensorId: string): Record<string, unknown>;
   setDisplayName(sensorId: string, displayName: string): void;
@@ -999,7 +1000,7 @@ export function createSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevi
 }
 
 function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDeviceContext): InternalSensorManager {
-  const { sensorsSubject, sensorsRpc } = NamespaceManager.sensorRegistryNamespaces();
+  const { sensorsSubject, sensorsRpc, privateDetectionsSubject } = NamespaceManager.sensorRegistryNamespaces();
   const ctx: ReactiveCameraDeviceContext | undefined =
     'rpc' in rpcOrContext && 'value' in (rpcOrContext as ReactiveCameraDeviceContext).rpc ? (rpcOrContext as ReactiveCameraDeviceContext) : undefined;
   // a bare RPCClient (nvr) gets a ref that never changes, so rpcCall sees one reactive surface
@@ -1007,6 +1008,7 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
 
   const sensorMap = shallowRef(new Map<string, InternalReactiveSensor>());
   let globalUnsubscribe: (() => void) | undefined;
+  let privateUnsubscribe: (() => void) | undefined;
   const sensorSubscriptions = new Map<string, () => void>();
   const pendingSubscriptions = new Set<string>();
   const refreshing = new Map<string, Set<string>>();
@@ -1155,6 +1157,18 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
     return Promise.all(refreshRuns).then(() => {});
   }
 
+  async function subscribePrivateDetections(): Promise<(() => void) | undefined> {
+    // detections of a private camera go to admins only, a viewer may not subscribe to them
+    const allowed = await rpcCall(rpcRef, (c) => c.createProxy<SensorRegistryRPC>(sensorsRpc).readsPrivateDetections()).catch(() => false);
+    if (!allowed) return undefined;
+    return rpcCall(rpcRef, (c) =>
+      c.subscribe<SensorEventMessage>(privateDetectionsSubject, (msg: SensorEventMessage) => {
+        const sensorId = (msg.data as PropertyChangedEvent).sensorId;
+        if (sensorSubscriptions.has(sensorId)) handlePerSensorEvent(sensorId, msg);
+      }),
+    );
+  }
+
   async function subscribeSensorSubject(sensorId: string): Promise<(() => void) | undefined> {
     const epoch = subscriptionEpoch;
     const namespace = NamespaceManager.sensorEventNamespaces(sensorId);
@@ -1281,6 +1295,8 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
   function dropSubscriptions(): void {
     globalUnsubscribe?.();
     globalUnsubscribe = undefined;
+    privateUnsubscribe?.();
+    privateUnsubscribe = undefined;
     for (const unsubscribe of sensorSubscriptions.values()) {
       unsubscribe();
     }
@@ -1323,6 +1339,9 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
           }
         }),
       );
+      assertCurrent(run);
+
+      privateUnsubscribe = await subscribePrivateDetections();
       assertCurrent(run);
 
       const [sensors, states] = await rpcCall(rpcRef, async (c) => {
