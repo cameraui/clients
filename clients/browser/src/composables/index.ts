@@ -80,6 +80,7 @@ export {
 } from './useSensor.js';
 export { clearSnapshotCache, getSnapshotTimestamp, getSnapshotUrl, useSnapshot } from './useSnapshot.js';
 export { clearStorageCache, useCameraStorage, usePluginStorage, useSensorStorage } from './useStorage.js';
+export { useLiveViewTest } from './useLiveViewTest.js';
 export { useTabVisibility } from './useTabVisibility.js';
 export { useTerminal, useTerminalSessions } from './useTerminal.js';
 
@@ -156,5 +157,6 @@ export type {
 } from './useSensor.js';
 export type { UseSnapshotReturn } from './useSnapshot.js';
 export type { ReactiveStorage, StorageRPC, UseStorageReturn } from './useStorage.js';
+export type { UseLiveViewTestReturn } from './useLiveViewTest.js';
 export type { UseTabVisibilityReturn } from './useTabVisibility.js';
 export type { UseTerminalOptions, UseTerminalReturn, UseTerminalSessionsReturn } from './useTerminal.js';
