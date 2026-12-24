@@ -49,7 +49,7 @@
     "@vitejs/plugin-vue": "^6.1.1",
     "@vue/eslint-config-prettier": "^10.2.0",
     "@vue/eslint-config-typescript": "^14.9.0",
-    "@vue/language-core": "^3.4.2",
+    "@vue/language-core": "^3.4.3",
     "@vue/tsconfig": "^0.9.1",
     "@vueuse/core": "^15.1.0",
     "@webgpu/types": "^0.1.74",
