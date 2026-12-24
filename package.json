@@ -30,7 +30,7 @@
   "author": "seydx",
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@vue/language-core": "^3.4.1",
+    "@vue/language-core": "^3.4.2",
     "tsx": "^4.23.16",
     "typescript": "5.9.3",
     "updates": "^20.1.0"
