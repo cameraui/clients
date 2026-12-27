@@ -15,6 +15,7 @@ export class FakeTransport implements Transport {
   failNextApplies = 0;
   failWith: unknown;
   ensureAliveCalls = 0;
+  dialAgainCalls = 0;
 
   private readonly emitter = new TransportEmitter();
   private readonly applyDelayMs: number;
@@ -54,6 +55,10 @@ export class FakeTransport implements Transport {
   async ensureAlive(): Promise<TransportStatus> {
     this.ensureAliveCalls++;
     return this.currentStatus;
+  }
+
+  dialAgain(): void {
+    this.dialAgainCalls++;
   }
 
   on<E extends TransportEvent>(event: E, handler: TransportEventHandler<E>): Unsubscribe {

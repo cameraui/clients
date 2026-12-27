@@ -64,6 +64,26 @@ describe('createHttpTransport — apply lifecycle', () => {
 });
 
 describe('createHttpTransport — request interceptor', () => {
+  it('holds a request while a path is searched and sends it over the new one', async () => {
+    let found = (): void => {};
+    const search = new Promise<void>((resolve) => (found = resolve));
+    const t = createHttpTransport({ pathSearch: () => search });
+    await t.apply(T1);
+    const sent: (string | undefined)[] = [];
+    t.client.defaults.adapter = async (config) => {
+      sent.push(config.baseURL);
+      return { data: null, status: 200, statusText: 'OK', headers: {}, config };
+    };
+
+    const request = t.client.get('/foo');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent).toEqual([]);
+    await t.apply(T2);
+    found();
+    await request;
+    expect(sent).toEqual(['https://nvr.example.com/api']);
+  });
+
   it('cancels a request if no target arrives within targetWaitMs', async () => {
     const t = createHttpTransport({ targetWaitMs: 30 });
     await expect(t.client.get('/foo')).rejects.toBeDefined();

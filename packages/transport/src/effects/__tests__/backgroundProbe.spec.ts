@@ -73,6 +73,45 @@ describe('createBackgroundProbe', () => {
     expect(onResult).toHaveBeenCalledWith('kept', LAN.url);
   });
 
+  it.each([
+    [true, 'kept', LAN.url],
+    [false, 'swap', WAN.url],
+  ])('waits until the channels were checked before it decides (healthy: %s)', async (healthy, outcome, url) => {
+    const kernel = createKernel({ context: makeCtx(), initial: onlinePhase(LAN) });
+    let settle!: (healthy: boolean) => void;
+    const bg = createBackgroundProbe({
+      kernel,
+      discover: async () => [WAN],
+      probe: async () => TOKENS,
+      prefer: (ep) => ep.mode === 'direct-lan',
+      isCurrentHealthy: () => new Promise((resolve) => (settle = resolve)),
+    });
+
+    const run = bg.run();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(kernel.phase.kind === 'online' && kernel.phase.target.endpoint.url).toBe(LAN.url);
+
+    settle(healthy);
+    await expect(run).resolves.toBe(outcome);
+    expect(kernel.phase.kind === 'online' && kernel.phase.target.endpoint.url).toBe(url);
+  });
+
+  it('leaves a target alone that changed while the channels were checked', async () => {
+    const kernel = createKernel({ context: makeCtx(), initial: onlinePhase(LAN) });
+    const bg = createBackgroundProbe({
+      kernel,
+      discover: async () => [WAN],
+      probe: async () => TOKENS,
+      isCurrentHealthy: async () => {
+        kernel.dispatch({ type: 'ENDPOINT_SWAP', endpoint: LAN_V6, tokens: TOKENS });
+        return false;
+      },
+    });
+
+    await expect(bg.run()).resolves.toBe('skipped');
+    expect(kernel.phase.kind === 'online' && kernel.phase.target.endpoint.url).toBe(LAN_V6.url);
+  });
+
   it('keeps a healthy target when an endpoint of the same class answers first', async () => {
     const kernel = createKernel({ context: makeCtx(), initial: onlinePhase(LAN) });
     const before = kernel.phase;
@@ -86,7 +125,7 @@ describe('createBackgroundProbe', () => {
       },
       lastTarget: () => (kernel.phase.kind === 'online' ? kernel.phase.target : null),
       prefer: (ep) => ep.mode === 'direct-lan',
-      preferGraceMs: 1_000,
+      preferGraceMs: () => 1_000,
       isCurrentHealthy: () => true,
       onResult,
     });

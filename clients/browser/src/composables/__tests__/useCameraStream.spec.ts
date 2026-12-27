@@ -343,7 +343,7 @@ describe('useCameraStream offscreen tiles', () => {
     await elapse(5000);
 
     expect(resumedAt).toHaveLength(3);
-    expect(Math.min(...resumedAt.slice(1).map((at, i) => at - resumedAt[i]))).toBeGreaterThanOrEqual(75);
+    expect(Math.min(...resumedAt.slice(1).map((at, i) => at - resumedAt[i]))).toBeGreaterThanOrEqual(25);
   });
 
   it('never stops a tile in picture-in-picture, and stops it once it leaves while still offscreen', async () => {

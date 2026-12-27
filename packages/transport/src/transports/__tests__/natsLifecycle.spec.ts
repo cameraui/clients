@@ -527,6 +527,29 @@ describe('nats transport: endpoint swap and resign', () => {
   });
 });
 
+describe('nats transport: dialAgain', () => {
+  it('drops a client that is still dialing and starts over', async () => {
+    onDial = (c) => c.open();
+    const t = make();
+    await t.apply(A);
+    last().emitStatus({ type: 'disconnect' });
+    await vi.waitFor(() => expect(t.health().up).toBe(false));
+
+    t.dialAgain();
+    await vi.waitFor(() => expect(t.health().up).toBe(true));
+    expect(clients).toHaveLength(2);
+  });
+
+  it('leaves a connection that is up alone', async () => {
+    onDial = (c) => c.open();
+    const t = make();
+    await t.apply(A);
+    t.dialAgain();
+    expect(clients).toHaveLength(1);
+    expect(t.health().up).toBe(true);
+  });
+});
+
 describe('nats transport: ensureAlive', () => {
   it('does nothing without a target', async () => {
     const t = make();

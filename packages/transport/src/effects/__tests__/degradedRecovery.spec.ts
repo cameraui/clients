@@ -150,7 +150,7 @@ describe('attachDegradedRecovery', () => {
   });
 
   it('probe failed and no channel up → still PROBE_FAILED_ALL (guard does not mask a real outage)', async () => {
-    const { kernel, socketio, nats, onHold, detach } = await setupPair(['failed']);
+    const { kernel, socketio, nats, onHold, detach } = await setupPair(['failed', 'failed']);
 
     socketio.emitDown('gone');
     nats.emitDown('gone');
@@ -221,13 +221,22 @@ describe('attachDegradedRecovery: WAN target with every channel down', () => {
     detach();
   });
 
-  it('waits for the grace on a LAN target', async () => {
-    const { socketio, nats, probe, detach } = await setupPair(['same']);
+  it('looks for another path once on a LAN target and keeps the grace', async () => {
+    const { kernel, socketio, nats, ensureAll, probe, detach } = await setupPair(['failed', 'failed']);
 
     socketio.emitDown('gone');
     nats.emitDown('gone');
     await vi.advanceTimersByTimeAsync(150);
-    expect(probe).not.toHaveBeenCalled();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(900);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(ensureAll).not.toHaveBeenCalled();
+    expect(kernel.phase.kind).toBe('online');
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(kernel.phase.kind).toBe('offline');
     detach();
   });
 });
@@ -291,12 +300,32 @@ describe('attachDegradedRecovery: backoff while a channel stays up', () => {
     detach();
   });
 
-  it('keeps the grace while no channel is up', async () => {
+  it('looks at once and then keeps the grace while no channel is up', async () => {
     const { socketio, nats, natsBulk, probes, detach } = await setupTriple();
 
     for (const t of [socketio, nats, natsBulk]) t.emitDown('gone');
     await vi.advanceTimersByTimeAsync(100 + 1_000 * 4 + 50);
-    expect(gaps(probes)).toEqual([1_000, 1_000, 1_000]);
+    expect(gaps(probes)).toEqual([1_000, 1_000, 1_000, 1_000]);
+    detach();
+  });
+
+  it('waits while it is paused and goes on afterwards', async () => {
+    const kernel = createKernel({ context: makeCtx(), initial: onlinePhase() });
+    const socketio = new FakeTransport({ spec: SOCKETIO_SPEC });
+    const signal = createConnectionSignal({ kernel, transports: [socketio], debounceMs: 100 });
+    const probe = vi.fn(async () => 'failed' as BackgroundProbeOutcome);
+    let paused = true;
+    const detach = attachDegradedRecovery({ kernel, signal, ensureAll: vi.fn(), probe, graceMs: 1_000, isPaused: () => paused });
+    await socketio.apply({ endpoint: LAN, tokens: TOKENS });
+
+    socketio.emitDown('gone');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(probe).not.toHaveBeenCalled();
+    expect(kernel.phase.kind).toBe('online');
+
+    paused = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(kernel.phase.kind).toBe('offline');
     detach();
   });
 

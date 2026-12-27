@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { connect as connectTcp, createServer as createNetServer } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { Server } from 'socket.io';
@@ -6,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { createSocketioTransport } from '../socketio.js';
 
+import type { AddressInfo, Socket } from 'node:net';
 import type { ConnectionTarget } from '../../core/types.js';
 
 const NS = ['/camera.ui', '/events', '/notifications', '/system'];
@@ -120,6 +122,88 @@ describe('socket.io transport against a real server', () => {
       newEngines: 1,
       live: 1,
     });
+  });
+
+  it('dialAgain replaces a dial that hangs', async () => {
+    const a = await startServer();
+    cleanups.push(a.close);
+    let dials = 0;
+    const held: Socket[] = [];
+    const gate = createNetServer((client) => {
+      client.on('error', () => {});
+      held.push(client);
+      if (++dials === 1) {
+        client.resume();
+        return;
+      }
+      const server = connectTcp(a.port, '127.0.0.1');
+      server.on('error', () => {});
+      held.push(server);
+      client.pipe(server).pipe(client);
+    });
+    await new Promise<void>((resolve) => gate.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      for (const socket of held) socket.destroy();
+      gate.close();
+    });
+    const t = createSocketioTransport();
+    cleanups.push(() => t.dispose());
+    await t.apply(target((gate.address() as AddressInfo).port));
+    await until(() => dials === 1);
+
+    t.dialAgain();
+    await until(() => t.health().up, 1_000);
+    expect(dials).toBe(2);
+    await until(() => held[0].destroyed, 1_000);
+  });
+
+  it('closes a dial without an answer on timeout, detach and endpoint change', async () => {
+    const dials: Socket[] = [];
+    const silent = createNetServer((client) => {
+      client.on('error', () => {});
+      client.resume();
+      dials.push(client);
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    const a = await startServer();
+    cleanups.push(a.close, () => {
+      for (const dial of dials) dial.destroy();
+      silent.close();
+    });
+    const dead = target((silent.address() as AddressInfo).port);
+    const t = createSocketioTransport({ timeout: 150, reconnectionDelay: 50, reconnectionDelayMax: 50 });
+    cleanups.push(() => t.dispose());
+
+    await t.apply(dead);
+    await until(() => dials.length === 2);
+    await until(() => dials[0].destroyed, 1_000);
+    await t.apply(null);
+    await until(() => dials.every((dial) => dial.destroyed), 1_000);
+
+    const before = dials.length;
+    await t.apply(dead);
+    await until(() => dials.length > before);
+    await t.apply(target(a.port));
+    await until(() => dials.every((dial) => dial.destroyed), 1_000);
+    await until(() => t.health().up);
+  });
+
+  it('is down between two endpoints until the new one answers', async () => {
+    const a = await startServer();
+    const b = await startServer();
+    cleanups.push(a.close, b.close);
+    const t = createSocketioTransport();
+    cleanups.push(() => t.dispose());
+    const events: string[] = [];
+    t.on('up', () => events.push('up'));
+    t.on('down', ({ reason }) => events.push(reason ?? 'down'));
+    await t.apply(target(a.port));
+    await until(() => t.health().up);
+
+    await t.apply(target(b.port));
+    expect(t.health().up).toBe(false);
+    await until(() => t.health().up);
+    expect(events).toEqual(['up', 'endpoint-changed', 'up']);
   });
 
   it('ensureAlive leaves a healthy connection alone', async () => {

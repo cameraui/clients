@@ -17,7 +17,7 @@ import type { CachedStreamEntry } from '../streaming/streamManager.js';
 import type { ActiveStreamingMode, ReactiveStream, StreamConnectionPath, StreamStatus, VideoStreamingMode } from '../streaming/types.js';
 import type { ReactiveCameraDevice } from '../types.js';
 
-const AUTO_STAGGER_STEP_MS = 75;
+const AUTO_STAGGER_STEP_MS = 25;
 const AUTO_STAGGER_RESET_MS = 500;
 const OFFSCREEN_STOP_DELAY_MS = 10_000;
 const HAVE_CURRENT_DATA = 2;

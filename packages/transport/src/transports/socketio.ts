@@ -50,7 +50,8 @@ export interface SocketioTransport extends Transport {
   acquire(namespace: string): Unsubscribe;
   onRebuild(handler: () => void): Unsubscribe;
   reviveDeadSockets(): void;
-  ensureAlive(): Promise<TransportStatus>;
+  ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus>;
+  dialAgain(): void;
 }
 
 export function createSocketioTransport(options: SocketioTransportOptions = {}): SocketioTransport {
@@ -246,6 +247,7 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     mgr.on('open', touchActivity);
     mgr.on('ping', touchActivity);
     mgr.on('packet', touchActivity);
+    mgr.on('error', () => dropDial(mgr));
     openSocket(mainNs, mgr, target);
     for (const ns of reopen) {
       if (!sockets.has(ns)) openSocket(ns, mgr, target);
@@ -261,6 +263,17 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     }
   }
 
+  function dropDial(mgr: Manager): void {
+    // an opening engine only closes after its handshake, without an answer the browser holds back every later websocket to this host
+    const dial = mgr.engine?.transport as unknown as { readyState: string; close(): void } | undefined;
+    if (dial?.readyState === 'opening') dial.close();
+  }
+
+  function closeManager(mgr: Manager): void {
+    dropDial(mgr);
+    mgr._close();
+  }
+
   function closeAllSockets(): void {
     const closing = [...sockets.values()];
     const mgr = manager;
@@ -271,7 +284,7 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
       sock.disconnect();
       sock.removeAllListeners();
     }
-    mgr?._close();
+    if (mgr) closeManager(mgr);
   }
 
   function rebindAuth(target: ConnectionTarget): void {
@@ -307,6 +320,7 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
       }
       closeAllSockets();
       stopRefresh();
+      if (status.up) markDown('endpoint-changed');
       try {
         await rebuildManager(target, epoch);
       } catch (err) {
@@ -399,13 +413,28 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     };
   }
 
+  function redialDeadEngine(): void {
+    if (!manager) return;
+    // the close schedules the reconnect right here, the delay is for a server that refuses, not for a dead link
+    manager.reconnectionDelay(0);
+    manager.engine?.close();
+    manager.reconnectionDelay(reconnectionDelay);
+  }
+
+  function dialAgain(): void {
+    if (disposed || !currentTarget || !manager || status.up) return;
+    // a dial from before a sleep or a network change hangs until its timeout
+    closeManager(manager);
+    rebindAuth(currentTarget);
+  }
+
   function reviveDeadSockets(): void {
     if (!currentTarget) return;
     if (status.up && isDeadNow()) {
       // the socket died in background, reconnect now instead of at the engine's ping timeout
       logger?.debug('reviveDeadSockets: engine stale — forcing reconnect');
       lastActivityAt = Date.now();
-      manager?.engine?.close();
+      redialDeadEngine();
       return;
     }
     const auth = buildAuth(currentTarget);
@@ -430,7 +459,7 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     }
   }
 
-  function ensureAlive(): Promise<TransportStatus> {
+  function ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus> {
     if (ensureInflight) return ensureInflight;
     const run = async (): Promise<TransportStatus> => {
       if (disposed || !currentTarget) return health();
@@ -441,11 +470,12 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
         const engine = main.io.engine;
         const answered = await new Promise<boolean>((resolve) => {
           main.timeout(PROBE_TIMEOUT_MS).emit('get-status', null, (err: Error | null) => resolve(!err));
+          giveUp?.then(() => resolve(false));
         });
         // a half-open link only surfaces at the engine ping deadline, up to 45 s after resume
         if (!answered && main.connected && main.io.engine === engine) {
           logger?.debug('ensureAlive: probe unanswered, closing engine');
-          engine.close();
+          redialDeadEngine();
         } else if (answered && currentTarget) {
           reconnectInactive(currentTarget);
         }
@@ -478,5 +508,6 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     onRebuild,
     reviveDeadSockets,
     ensureAlive,
+    dialAgain,
   };
 }

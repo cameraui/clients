@@ -51,6 +51,7 @@ const lib = vi.hoisted(() => {
 
     readonly nsps: Record<string, FakeSocket> = {};
     readonly engine: FakeEngine;
+    readonly delays: number[] = [];
     closed = false;
 
     constructor(
@@ -70,6 +71,10 @@ const lib = vi.hoisted(() => {
     _close(): void {
       this.closed = true;
       this.dropAll('forced close');
+    }
+
+    reconnectionDelay(ms: number): void {
+      this.delays.push(ms);
     }
 
     dropAll(reason: string): void {
@@ -335,6 +340,7 @@ describe('socketio transport', () => {
 
       expect(main.sent.filter((p) => p.event === 'get-status')).toHaveLength(1);
       expect(managerOf(transport).engine.closed).toBe(1);
+      expect(managerOf(transport).delays).toEqual([0, 1_000]);
       expect(a.up).toBe(false);
       expect(b.up).toBe(false);
     });

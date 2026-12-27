@@ -1,4 +1,5 @@
 import type { Kernel } from '../core/kernel.js';
+import type { EndpointMode } from '../core/types.js';
 import type { ConnectionSignal, ConnectionSignalHandle } from '../signal.js';
 import type { BackgroundProbeOutcome } from './backgroundProbe.js';
 
@@ -12,6 +13,7 @@ export interface DegradedRecoveryOptions {
   readonly graceMs?: number;
   readonly maxBackoffMs?: number;
   readonly isReachable?: () => boolean;
+  readonly isPaused?: () => boolean;
   readonly onEscalate?: (round: number) => void;
   readonly onOffline?: (reason: string) => void;
   readonly onHold?: (reason: string) => void;
@@ -28,6 +30,7 @@ export function attachDegradedRecovery(options: DegradedRecoveryOptions): Detach
   // rounds in a row that ended with a channel up
   let backoff = 0;
   let channels = '';
+  let looked = false;
   let detached = false;
 
   function clearTimer(): void {
@@ -42,6 +45,7 @@ export function attachDegradedRecovery(options: DegradedRecoveryOptions): Detach
     round = 0;
     backoff = 0;
     channels = '';
+    looked = false;
   }
 
   function arm(): void {
@@ -62,12 +66,20 @@ export function attachDegradedRecovery(options: DegradedRecoveryOptions): Detach
 
   async function escalate(): Promise<void> {
     if (detached || options.signal.current.kind !== 'degraded') return;
+    if (options.isPaused?.()) {
+      arm();
+      return;
+    }
     round++;
     options.onEscalate?.(round);
     options.ensureAll();
     const outcome = await options.probe();
     if (detached || options.signal.current.kind !== 'degraded') return;
     if (outcome === 'failed') {
+      if (options.isPaused?.()) {
+        arm();
+        return;
+      }
       // false negative when a channel is already back, on a cold-radio wake the probe can time out while nats is up
       if (options.isReachable?.()) {
         options.onHold?.('probe failed but a channel is up — holding');
@@ -82,9 +94,9 @@ export function attachDegradedRecovery(options: DegradedRecoveryOptions): Detach
     rearm();
   }
 
-  function lostWanTarget(): boolean {
+  function lostTarget(): EndpointMode | null {
     const phase = options.kernel.phase;
-    return phase.kind === 'online' && phase.target.endpoint.mode === 'direct-wan' && options.isReachable?.() === false;
+    return phase.kind === 'online' && options.isReachable?.() === false ? phase.target.endpoint.mode : null;
   }
 
   function onDegraded(signal: Extract<ConnectionSignal, { kind: 'degraded' }>): void {
@@ -96,10 +108,18 @@ export function attachDegradedRecovery(options: DegradedRecoveryOptions): Detach
         clearTimer();
       }
     }
-    if (round === 0 && lostWanTarget()) {
+    const lost = round === 0 ? lostTarget() : null;
+    if (lost === 'direct-wan') {
       disarm();
       escalate();
-    } else arm();
+      return;
+    }
+    arm();
+    // a server restarting at home keeps its grace, another path that answers means we left
+    if (lost && !looked) {
+      looked = true;
+      options.probe();
+    }
   }
 
   const unsub = options.signal.subscribe((next) => {

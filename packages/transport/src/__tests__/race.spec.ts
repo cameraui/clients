@@ -94,16 +94,51 @@ describe('raceFirst — failure semantics', () => {
       { endpoint: WAN, run: () => new Promise<string>(() => {}) },
     ];
 
-    const err = await raceFirst(candidates, {
+    const race = raceFirst(candidates, {
       shortCircuit: (e) => (e as { kind?: string }).kind === 'needs-auth',
     }).then(
       () => null,
       (e) => e as RaceFirstError,
     );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const err = await race;
 
     expect(err).toBeInstanceOf(RaceFirstError);
     expect(err!.kind).toBe('short-circuit');
     expect(err!.endpoint).toEqual(LAN);
+  });
+
+  it('lets another endpoint win after a refusal', async () => {
+    const candidates: RaceCandidate<string>[] = [
+      {
+        endpoint: LAN,
+        run: () => Promise.reject(Object.assign(new Error('lan'), { kind: 'needs-auth' })),
+      },
+      { endpoint: WAN, run: () => new Promise((resolve) => setTimeout(() => resolve('wan'), 50)) },
+    ];
+
+    const race = raceFirst(candidates, {
+      prefer: (endpoint) => endpoint === LAN,
+      shortCircuit: (e) => (e as { kind?: string }).kind === 'needs-auth',
+    });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(await race).toEqual({ endpoint: WAN, value: 'wan' });
+  });
+
+  it('reports the refusal at once when every other endpoint failed', async () => {
+    const candidates: RaceCandidate<string>[] = [
+      {
+        endpoint: LAN,
+        run: () => Promise.reject(Object.assign(new Error('lan'), { kind: 'needs-auth' })),
+      },
+      { endpoint: WAN, run: () => Promise.reject(new Error('wan')) },
+    ];
+    await expect(raceFirst(candidates, { shortCircuit: (e) => (e as { kind?: string }).kind === 'needs-auth' })).rejects.toMatchObject({
+      kind: 'short-circuit',
+      endpoint: LAN,
+    });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('rejects with aborted when parent signal fires before any candidate settles', async () => {

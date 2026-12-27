@@ -168,7 +168,7 @@ describe('attachProbeLoop — failure semantics', () => {
     const kernel = createKernel({ context: makeCtx(), initial: discoveringPhase() });
     const detach = attachProbeLoop({ kernel, discover, probe });
 
-    await vi.waitFor(() => expect(kernel.phase.kind).toBe('needs-auth'));
+    await vi.waitFor(() => expect(kernel.phase.kind).toBe('needs-auth'), { timeout: 2_000 });
     if (kernel.phase.kind === 'needs-auth') {
       expect(kernel.phase.reason).toBe('needs-auth');
     }

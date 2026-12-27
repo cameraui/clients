@@ -14,8 +14,8 @@ export interface BackgroundProbeOptions {
   readonly lastTarget?: () => ConnectionTarget | null;
   readonly timeoutByMode?: TimeoutByModeFn;
   readonly prefer?: (endpoint: Endpoint) => boolean;
-  readonly preferGraceMs?: number;
-  readonly isCurrentHealthy?: () => boolean;
+  readonly preferGraceMs?: () => number;
+  readonly isCurrentHealthy?: () => boolean | Promise<boolean>;
   readonly onResult?: (outcome: BackgroundProbeOutcome, detail?: string) => void;
   readonly ready?: () => Promise<unknown>;
 }
@@ -55,7 +55,7 @@ export function createBackgroundProbe(options: BackgroundProbeOptions): Backgrou
         timeoutByMode: options.timeoutByMode,
         parentSignal: ctrl.signal,
         prefer: options.prefer,
-        preferGraceMs: options.preferGraceMs,
+        preferGraceMs: options.preferGraceMs?.(),
       });
       if (disposed) return 'skipped';
       const phase = options.kernel.phase;
@@ -68,13 +68,19 @@ export function createBackgroundProbe(options: BackgroundProbeOptions): Backgrou
       // swaps rebuild every channel and the race can misfire after a network switch, so a healthy target only moves to a preferred path
       const preferredWinner = options.prefer?.(endpoint) ?? false;
       const preferredCurrent = options.prefer?.(current) ?? false;
-      if (!same && options.isCurrentHealthy?.() === true && !(preferredWinner && !preferredCurrent)) {
+      const healthy = !same && !(preferredWinner && !preferredCurrent) && (await options.isCurrentHealthy?.()) === true;
+      const live = options.kernel.phase;
+      if (disposed || live.kind !== 'online' || live.target.endpoint.url !== current.url) {
+        options.onResult?.('skipped', 'target changed meanwhile');
+        return 'skipped';
+      }
+      if (healthy) {
         if (value !== lastTokens) options.kernel.dispatch({ type: 'TOKENS_REFRESHED', tokens: value });
         options.onResult?.('kept', preferredWinner === preferredCurrent ? `${current.url} (same class as ${endpoint.url})` : current.url);
         return 'kept';
       }
       // a probe that only confirmed the round's tokens must not undo a refresh that landed meanwhile
-      const tokens = value === lastTokens ? phase.target.tokens : value;
+      const tokens = value === lastTokens ? live.target.tokens : value;
       options.kernel.dispatch({ type: 'ENDPOINT_SWAP', endpoint, tokens });
       const outcome = same ? 'same' : 'swap';
       options.onResult?.(outcome, endpoint.url);

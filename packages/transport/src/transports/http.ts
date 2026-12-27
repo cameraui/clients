@@ -24,6 +24,7 @@ export interface HttpTransportOptions {
   readonly authRetryWaitMs?: number;
   readonly spec?: Partial<TransportSpec>;
   readonly authorize?: HttpAuthorizer;
+  readonly pathSearch?: () => Promise<unknown> | null;
   readonly logger?: Logger;
 }
 
@@ -144,6 +145,8 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
   }
 
   client.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
+    // the old address is dead by then, requests to it hang and use up the browser's connections per host
+    await options.pathSearch?.();
     if (!currentTarget) {
       await waitForTarget(config.signal);
     }

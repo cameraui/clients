@@ -22,6 +22,7 @@ export interface RaceFirstOptions {
 }
 
 const DEFAULT_PREFER_GRACE_MS = 400;
+const VERDICT_GRACE_MS = 1_000;
 
 export interface RaceFirstResult<T> {
   readonly endpoint: Endpoint;
@@ -60,6 +61,7 @@ export function raceFirst<T>(candidates: readonly RaceCandidate<T>[], options: R
     let settled = false;
     let remaining = candidates.length;
     let pendingPreferred = prefer ? candidates.filter((c) => prefer(c.endpoint)).length : 0;
+    let verdict: RaceFirstError | null = null;
     let held: { endpoint: Endpoint; value: T; ctrl: AbortController } | null = null;
     const lastErrors = new Map<Endpoint, unknown>();
     const abortControllers: AbortController[] = [];
@@ -135,13 +137,19 @@ export function raceFirst<T>(candidates: readonly RaceCandidate<T>[], options: R
           const finalErr = isTimeout ? new RaceFirstError(`timeout (${delay}ms)`, cand.endpoint, err, 'all-failed') : err;
           lastErrors.set(cand.endpoint, finalErr);
 
-          if (shortCircuit?.(finalErr)) {
-            finishFail(new RaceFirstError('raceFirst: short-circuit', cand.endpoint, finalErr, 'short-circuit'));
-            return;
+          remaining--;
+          if (!verdict && shortCircuit?.(finalErr)) {
+            const refusal = new RaceFirstError('raceFirst: short-circuit', cand.endpoint, finalErr, 'short-circuit');
+            verdict = refusal;
+            // a stranger at the server's home address refuses too, the others get a moment to accept
+            timers.push(setTimeout(() => (held ? settleHeld() : finishFail(refusal)), VERDICT_GRACE_MS));
           }
 
-          remaining--;
           if (remaining <= 0) {
+            if (verdict) {
+              finishFail(verdict);
+              return;
+            }
             // skip bare timeouts so the reported cause is a real failure
             const usable = [...lastErrors.entries()].filter(([, e]) => {
               if (e instanceof RaceFirstError) return e.kind !== 'all-failed' || !(e.cause instanceof Error && e.cause.message === 'aborted');

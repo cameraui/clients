@@ -53,7 +53,8 @@ export interface NatsTransport extends Transport {
   subscribeClient(listener: NatsClientListener): Unsubscribe;
   probeAlive(timeoutMs?: number): Promise<void>;
   forceReconnect(): Promise<void>;
-  ensureAlive(): Promise<TransportStatus>;
+  ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus>;
+  dialAgain(): void;
 }
 
 function newConnId(): string {
@@ -543,7 +544,7 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
 
   let ensureInflight: Promise<TransportStatus> | null = null;
 
-  function ensureAlive(): Promise<TransportStatus> {
+  function ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus> {
     if (ensureInflight) return ensureInflight;
     const run = async (): Promise<TransportStatus> => {
       if (disposed || !currentTarget || parked) return health();
@@ -562,12 +563,15 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
       }
       // stale can be a heartbeat throttled in a hidden window while the socket still answers
       if (status.up) {
+        const probed = proxy;
         try {
-          await probeAlive(3_000);
+          await Promise.race([probeAlive(3_000), rejectAfter(giveUp)]);
           return status;
         } catch {
           // proved dead, fall through to the forced redial
         }
+        // the target moved on meanwhile, its new client is dialing already
+        if (proxy !== probed) return health();
       }
       try {
         await forceReconnect();
@@ -582,6 +586,14 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
     return ensureInflight;
   }
 
+  function dialAgain(): void {
+    if (disposed || !currentTarget || parked || status.up) return;
+    // a dial from before a sleep or a network change hangs until its timeout and holds up every later one to the same host
+    rebuildClient(currentTarget, ++applyEpoch).catch(() => {
+      // parked or crashed, health() says why
+    });
+  }
+
   return {
     spec,
     apply,
@@ -593,6 +605,7 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
     probeAlive,
     forceReconnect,
     ensureAlive,
+    dialAgain,
   };
 }
 
@@ -609,6 +622,12 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener('abort', done);
       resolve();
     }
+  });
+}
+
+function rejectAfter(giveUp: Promise<unknown> = new Promise(() => {})): Promise<never> {
+  return giveUp.then(() => {
+    throw new Error('given up');
   });
 }
 
