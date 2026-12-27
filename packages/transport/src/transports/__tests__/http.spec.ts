@@ -1,3 +1,4 @@
+import axios from 'axios';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createKernel } from '../../core/kernel.js';
@@ -82,6 +83,49 @@ describe('createHttpTransport — request interceptor', () => {
     found();
     await request;
     expect(sent).toEqual(['https://nvr.example.com/api']);
+  });
+
+  function hangingOn(url: string, sent: string[]) {
+    return (config: any) =>
+      new Promise<any>((resolve, reject) => {
+        sent.push(`${config.method} ${config.baseURL}${config.url}`);
+        if (config.baseURL.startsWith(url)) config.signal?.addEventListener('abort', () => reject(new axios.CanceledError('canceled', config)));
+        else resolve({ data: 'ok', status: 200, statusText: 'OK', headers: {}, config });
+      });
+  }
+
+  it('sends a read again when the path it waits on is lost', async () => {
+    let lost = false;
+    const t = createHttpTransport({ pathLost: () => lost });
+    await t.apply(T1);
+    const sent: string[] = [];
+    t.client.defaults.adapter = hangingOn(T1.endpoint.url, sent);
+
+    const read = t.client.get('/foo');
+    const write = vi.fn();
+    t.client.post('/bar').then(write, write);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    lost = true;
+    await t.apply(T2);
+    expect((await read).data).toBe('ok');
+    expect(sent).toEqual(['get https://nvr.local:3443/api/foo', 'post https://nvr.local:3443/api/bar', 'get https://nvr.example.com/api/foo']);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('leaves a read alone when the old path still works, and lets the caller cancel it', async () => {
+    const t = createHttpTransport({ pathLost: () => false });
+    await t.apply(T1);
+    const sent: string[] = [];
+    t.client.defaults.adapter = hangingOn(T1.endpoint.url, sent);
+
+    const caller = new AbortController();
+    const read = t.client.get('/foo', { signal: caller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await t.apply(T2);
+    expect(sent).toHaveLength(1);
+    caller.abort();
+    await expect(read).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    expect(sent).toHaveLength(1);
   });
 
   it('cancels a request if no target arrives within targetWaitMs', async () => {

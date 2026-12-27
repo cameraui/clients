@@ -1,6 +1,6 @@
 import axios, { AxiosError, AxiosHeaders, CanceledError } from 'axios';
 
-import type { AxiosAdapter, AxiosInstance, AxiosResponse, GenericAbortSignal, InternalAxiosRequestConfig, ResponseType } from 'axios';
+import type { AxiosAdapter, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig, ResponseType } from 'axios';
 
 export type NativeResponseType = 'text' | 'json' | 'blob' | 'arraybuffer' | 'document';
 
@@ -80,13 +80,13 @@ export function shouldUseNativeHttp(config: InternalAxiosRequestConfig, exclude?
 
 export function createNativeHttpAdapter(binding: NativeHttpBinding): AxiosAdapter {
   return async (config) => {
-    throwIfAborted(config.signal);
+    throwIfAborted(config);
 
     const headers = flattenHeaders(config.headers);
     if (binding.extraHeaders) Object.assign(headers, binding.extraHeaders);
 
     const body = await encodeBody(config, headers);
-    throwIfAborted(config.signal);
+    throwIfAborted(config);
     if (body.contentType) setContentType(headers, body.contentType);
 
     const timeout = typeof config.timeout === 'number' && config.timeout > 0 ? config.timeout : undefined;
@@ -142,19 +142,19 @@ export function applyNativeHttp(client: AxiosInstance, opts: { enabled: boolean;
   client.defaults.adapter = (config) => (shouldUseNativeHttp(config, opts.exclude) ? native(config) : fallback(config));
 }
 
-function throwIfAborted(signal?: GenericAbortSignal): void {
-  if (signal?.aborted) throw new CanceledError('canceled');
+function throwIfAborted(config: InternalAxiosRequestConfig): void {
+  if (config.signal?.aborted) throw new CanceledError('canceled', config);
 }
 
 function raceNative<T>(pending: Promise<T>, config: InternalAxiosRequestConfig, timeout: number | undefined): Promise<T> {
   const signal = config.signal;
   const abortable = !!signal && typeof signal.addEventListener === 'function';
   if (!abortable && !timeout) return pending;
-  if (signal?.aborted) return Promise.reject(new CanceledError('canceled'));
+  if (signal?.aborted) return Promise.reject(new CanceledError('canceled', config));
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => {
       cleanup();
-      reject(new CanceledError('canceled'));
+      reject(new CanceledError('canceled', config));
     };
     const timer = timeout
       ? setTimeout(() => {

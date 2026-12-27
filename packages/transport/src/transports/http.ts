@@ -25,6 +25,7 @@ export interface HttpTransportOptions {
   readonly spec?: Partial<TransportSpec>;
   readonly authorize?: HttpAuthorizer;
   readonly pathSearch?: () => Promise<unknown> | null;
+  readonly pathLost?: () => boolean;
   readonly logger?: Logger;
 }
 
@@ -37,6 +38,13 @@ interface AccessWaiter {
   staleAccess: string;
   resolve: (fresh: boolean) => void;
   reject: (reason: unknown) => void;
+}
+
+interface MovableRequest {
+  readonly caller?: GenericAbortSignal;
+  readonly ownBase: boolean;
+  readonly move: () => void;
+  readonly release: () => void;
 }
 
 interface AuthRetryConfig extends InternalAxiosRequestConfig {
@@ -62,6 +70,8 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
   let disposed = false;
   const targetWaiters = new Set<TargetWaiter>();
   const accessWaiters = new Set<AccessWaiter>();
+  const movable = new Map<GenericAbortSignal, MovableRequest>();
+  const moved = new WeakSet<MovableRequest>();
 
   const client = axios.create({
     timeout: options.timeoutMs ?? 30_000,
@@ -144,6 +154,38 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
     }
   }
 
+  function makeMovable(config: InternalAxiosRequestConfig, ownBase: boolean): void {
+    // only what the server may safely see twice
+    if (!options.pathLost || (config.method ?? 'get').toLowerCase() !== 'get') return;
+    const caller = config.signal;
+    const abort = new AbortController();
+    const onAbort = (): void => abort.abort();
+    if (caller?.aborted) onAbort();
+    else caller?.addEventListener?.('abort', onAbort);
+    const request: MovableRequest = {
+      caller,
+      ownBase,
+      move: () => {
+        moved.add(request);
+        abort.abort();
+      },
+      release: () => {
+        movable.delete(abort.signal);
+        caller?.removeEventListener?.('abort', onAbort);
+      },
+    };
+    config.signal = abort.signal;
+    movable.set(abort.signal, request);
+  }
+
+  function releaseRequest(config?: InternalAxiosRequestConfig): MovableRequest | undefined {
+    const request = config?.signal ? movable.get(config.signal) : undefined;
+    if (!config || !request) return undefined;
+    request.release();
+    config.signal = request.caller;
+    return request;
+  }
+
   client.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
     // the old address is dead by then, requests to it hang and use up the browser's connections per host
     await options.pathSearch?.();
@@ -155,7 +197,8 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
       throw new axios.Cancel('http-transport: no target');
     }
     (config as AuthRetryConfig)._sentAccess = target.tokens.access;
-    if (!config.baseURL) {
+    const ownBase = !config.baseURL;
+    if (ownBase) {
       config.baseURL = `${target.endpoint.url}${apiPrefix}`;
     }
     if (options.authorize) {
@@ -163,11 +206,13 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
     } else {
       config.headers.set('Authorization', `Bearer ${target.tokens.access}`);
     }
+    makeMovable(config, ownBase);
     return config;
   });
 
   client.interceptors.response.use(
     (response) => {
+      releaseRequest(response.config);
       if (!status.up) {
         status = { up: true };
         logger?.debug('markUp');
@@ -176,6 +221,12 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
       return response;
     },
     async (error: AxiosError) => {
+      const request = releaseRequest(error.config);
+      if (request && error.config && moved.has(request) && !request.caller?.aborted && !disposed) {
+        logger?.debug(`sent again over the new path (${error.config.url ?? 'unknown-url'})`);
+        if (request.ownBase) delete error.config.baseURL;
+        return client(error.config);
+      }
       if (axios.isCancel(error)) return Promise.reject(error);
       if (!error.response) {
         markDown(error.message ?? 'network');
@@ -248,6 +299,8 @@ export function createHttpTransport(options: HttpTransportOptions = {}): HttpTra
 
     if (endpointChanged) {
       status = { up: false };
+      // the old address is dead, its requests would hang until their timeout
+      if (options.pathLost?.()) for (const request of [...movable.values()]) request.move();
     }
 
     flushTargetWaiters();
