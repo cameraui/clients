@@ -1191,6 +1191,27 @@ describe('StreamConnection stall watchdog', () => {
     scope.stop();
   });
 
+  it('restarts a stream that stands still at once when its path was silent, and leaves a moving one alone', async () => {
+    const { conn, ws, video, scope } = setup({ mode: 'webrtc' });
+    await conn.start();
+    ws.handles[0].serverOpen();
+    await settle();
+    FakePeerConnection.instances[0].connect();
+    await settle();
+
+    conn.restartIfStill();
+    for (let i = 0; i < 10; i++) {
+      video.presentFrame();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(FakePeerConnection.instances).toHaveLength(1);
+
+    conn.restartIfStill();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(FakePeerConnection.instances[0].closed).toBe(true);
+    scope.stop();
+  });
+
   it('does not judge a WebRTC stream when the browser reports no frame counts', async () => {
     const { conn, ws, video, scope } = setup({ mode: 'webrtc' });
     (video as { getVideoPlaybackQuality?: unknown }).getVideoPlaybackQuality = undefined;

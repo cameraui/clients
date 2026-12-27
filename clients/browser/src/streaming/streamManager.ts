@@ -151,16 +151,13 @@ class StreamManager {
   }
 
   public restartConnected(): number {
-    const streams = new Set(this.standalone);
-    for (const entry of this.streams.values()) streams.add(entry.stream);
+    const streams = this.connectedStreams();
+    for (const stream of streams) stream.restart().catch(() => {});
+    return streams.length;
+  }
 
-    let restarted = 0;
-    for (const stream of streams) {
-      if (stream.status.value !== 'connected' || stream.paused.value) continue;
-      stream.restart().catch(() => {});
-      restarted++;
-    }
-    return restarted;
+  public restartStill(): void {
+    for (const stream of this.connectedStreams()) stream.restartIfStill?.();
   }
 
   public forceRelease(cameraName: string): void {
@@ -187,6 +184,12 @@ class StreamManager {
       mode: entry.stream.activeMode.value,
       resolution: entry.stream.activeResolution.value,
     }));
+  }
+
+  private connectedStreams(): ReactiveStream[] {
+    const streams = new Set(this.standalone);
+    for (const entry of this.streams.values()) streams.add(entry.stream);
+    return [...streams].filter((stream) => stream.status.value === 'connected' && !stream.paused.value);
   }
 
   private pickVisibleConsumer(
@@ -244,4 +247,8 @@ export function createStreamManager(config?: StreamManagerConfig): StreamManager
 
 export function restartConnectedStreams(): number {
   return streamManager.restartConnected();
+}
+
+export function restartStillStreams(): void {
+  streamManager.restartStill();
 }

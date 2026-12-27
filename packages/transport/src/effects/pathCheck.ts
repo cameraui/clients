@@ -5,7 +5,7 @@ import type { Transport } from '../transports/contract.js';
 export type PathVerdict = 'alive' | 'reachable' | 'lost' | 'down';
 
 export interface CheckedTransport extends Transport {
-  ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus>;
+  ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus>;
 }
 
 export interface PathCheckOptions {
@@ -20,7 +20,7 @@ export interface PathCheckOptions {
 }
 
 export interface PathCheck {
-  run(): Promise<PathVerdict>;
+  run(routine?: boolean): Promise<PathVerdict>;
   holds(): Promise<boolean> | null;
   dispose(): void;
 }
@@ -42,7 +42,7 @@ export function createPathCheck(options: PathCheckOptions): PathCheck {
   const doubtAfterMs = options.doubtAfterMs ?? DEFAULT_DOUBT_AFTER_MS;
   let running: Running | null = null;
 
-  function start(): Running {
+  function start(routine: boolean): Running {
     const phase = options.kernel.phase;
     const url = phase.kind === 'online' ? phase.target.endpoint.url : null;
     const wasUp = options.transports.some((transport) => transport.health().up);
@@ -50,6 +50,7 @@ export function createPathCheck(options: PathCheckOptions): PathCheck {
     const timers = new Set<ReturnType<typeof setTimeout>>();
     let open = options.transports.length;
     let settled = false;
+    let alive = false;
 
     let settleVerdict!: (verdict: PathVerdict) => void;
     let settleHolds!: (holds: boolean) => void;
@@ -65,6 +66,7 @@ export function createPathCheck(options: PathCheckOptions): PathCheck {
     function finish(result: PathVerdict): void {
       if (settled) return;
       settled = true;
+      alive = result === 'alive';
       dialing.abort();
       for (const timer of timers) clearTimeout(timer);
       settleHolds(result === 'alive' || result === 'reachable');
@@ -110,7 +112,7 @@ export function createPathCheck(options: PathCheckOptions): PathCheck {
       // the redial after a proven death can take as long as the network is gone, the down event counts first
       if (wentDown) done();
       transport
-        .ensureAlive(giveUp)
+        .ensureAlive(giveUp, routine ? () => alive : undefined)
         .then((status) => {
           options.onChecked?.(transport, before, status);
           done();
@@ -125,9 +127,9 @@ export function createPathCheck(options: PathCheckOptions): PathCheck {
   }
 
   return {
-    run() {
+    run(routine = false) {
       if (running) return running.verdict;
-      const current = start();
+      const current = start(routine);
       running = current;
       current.verdict.then(() => {
         if (running === current) running = null;

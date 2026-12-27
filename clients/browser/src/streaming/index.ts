@@ -4,7 +4,7 @@ export { STREAM_CONFIG } from './config.js';
 export { testLiveView } from './liveViewTest.js';
 
 export { createStreamConnection, StreamConnection } from './streamConnection.js';
-export { createStreamManager, restartConnectedStreams, streamManager } from './streamManager.js';
+export { createStreamManager, restartConnectedStreams, restartStillStreams, streamManager } from './streamManager.js';
 
 export type { ActivityMode, ActivityModeConfig, CameraActivityMode } from './activityMode.js';
 export type { LiveViewAddressKind, LiveViewTestResult, LiveViewVerdict } from './liveViewTest.js';

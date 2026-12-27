@@ -633,6 +633,25 @@ describe('nats transport: ensureAlive', () => {
     expect(t.health()).toEqual({ up: false, lastError: 'staleConnection' });
   });
 
+  it.each([
+    { holds: true, answersAgain: true, probes: 2, redials: 0 },
+    { holds: true, answersAgain: false, probes: 2, redials: 1 },
+    { holds: false, answersAgain: true, probes: 1, redials: 1 },
+  ])('asks a silent connection again while the path holds (holds: $holds, answers again: $answersAgain)', async ({ holds, answersAgain, probes, redials }) => {
+    onDial = (c) => c.open();
+    const t = make();
+    await t.apply(A);
+    const live = last();
+    live.flushError = new Error('timeout');
+
+    await t.ensureAlive(undefined, () => {
+      if (answersAgain) live.flushError = undefined;
+      return holds;
+    });
+    expect(live.flushes).toHaveLength(probes);
+    expect(live.forceReconnects).toBe(redials);
+  });
+
   it('redials a wall-clock stale connection whose probe goes unanswered', async () => {
     onDial = (c) => c.open();
     const t = make();

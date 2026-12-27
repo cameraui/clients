@@ -53,6 +53,8 @@ const WS_RESOLVE_TIMEOUT = 15_000;
 const HEALTH_CHECK_INTERVAL = 1000;
 const STALL_AFTER = 3000;
 const STALL_RECONNECT_AFTER = 15_000;
+const DOUBTED_RECONNECT_AFTER = 2_000;
+const DOUBT_FOR = 5_000;
 const HAVE_CURRENT_DATA = 2;
 const PROBE_WAIT_MS = 2_000;
 const WEBRTC_RETRY_DELAYS = [30_000, 120_000, 600_000];
@@ -147,6 +149,7 @@ export class StreamConnection implements ReactiveStream {
   private mseStopPending = false;
   private healthInterval: ReturnType<typeof setInterval> | undefined;
   private lastProgressAt = 0;
+  private doubtedUntil = 0;
   private lastMediaTime = 0;
   private lastFrameCount: number | undefined;
   private frameCounterLive = false;
@@ -607,6 +610,10 @@ export class StreamConnection implements ReactiveStream {
 
   public restart(): Promise<void> {
     return this.reconnect(0);
+  }
+
+  public restartIfStill(): void {
+    this.doubtedUntil = performance.now() + DOUBT_FOR;
   }
 
   public invalidateProbe(): void {
@@ -1687,6 +1694,7 @@ export class StreamConnection implements ReactiveStream {
 
   private resetHealthBaseline(video: HTMLVideoElement): void {
     this.lastProgressAt = performance.now();
+    this.doubtedUntil = 0;
     this.lastMediaTime = video.currentTime;
     this.lastFrameCount = this.frameCount(video);
     this.frameCounterLive = false;
@@ -1714,7 +1722,10 @@ export class StreamConnection implements ReactiveStream {
     }
 
     const silentFor = now - this.lastProgressAt;
-    if (silentFor >= STALL_RECONNECT_AFTER) {
+    if (now < this.doubtedUntil && silentFor >= DOUBTED_RECONNECT_AFTER) {
+      log.debug(`no frame for ${Math.round(silentFor)}ms after the path was silent, restarting`);
+      this.restart().catch(() => {});
+    } else if (silentFor >= STALL_RECONNECT_AFTER) {
       log.debug(`no frame for ${Math.round(silentFor)}ms, reconnecting`);
       this.retryLater();
     } else if (silentFor >= STALL_AFTER) {

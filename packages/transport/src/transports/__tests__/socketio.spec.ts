@@ -326,6 +326,27 @@ describe('socketio transport', () => {
       expect(managerOf(transport).engine.closed).toBe(0);
     });
 
+    it.each([
+      { answersAgain: true, closed: 0 },
+      { answersAgain: false, closed: 1 },
+    ])('asks a silent connection again while the path holds (answers again: $answersAgain)', async ({ answersAgain, closed }) => {
+      vi.useFakeTimers();
+      transport = createSocketioTransport();
+      await transport.apply(A);
+      const main = fake(transport.socket());
+      main.serverAccept();
+
+      const checked = transport.ensureAlive(undefined, () => {
+        if (answersAgain) main.responder = () => 'ready';
+        return true;
+      });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await checked;
+
+      expect(main.sent.filter((p) => p.event === 'get-status')).toHaveLength(2);
+      expect(managerOf(transport).engine.closed).toBe(closed);
+    });
+
     it('closes the engine once when the probe goes unanswered', async () => {
       vi.useFakeTimers();
       transport = createSocketioTransport();

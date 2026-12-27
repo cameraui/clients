@@ -50,7 +50,7 @@ export interface SocketioTransport extends Transport {
   acquire(namespace: string): Unsubscribe;
   onRebuild(handler: () => void): Unsubscribe;
   reviveDeadSockets(): void;
-  ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus>;
+  ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus>;
   dialAgain(): void;
 }
 
@@ -440,11 +440,11 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     const auth = buildAuth(currentTarget);
     let revived = 0;
     for (const sock of sockets.values()) {
-      if (!sock.connected) {
-        sock.auth = auth;
-        sock.connect();
-        revived++;
-      }
+      // mid-handshake on an open engine, connect() would send a second CONNECT and the server closes the connection
+      if (sock.connected || (sock.active && sock.io._readyState === 'open')) continue;
+      sock.auth = auth;
+      sock.connect();
+      revived++;
     }
     logger?.debug(`reviveDeadSockets: ${revived}/${sockets.size} reconnecting`);
   }
@@ -459,7 +459,16 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
     }
   }
 
-  function ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus> {
+  async function answersProbe(main: Socket, giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<boolean> {
+    const answered = await new Promise<boolean>((resolve) => {
+      main.timeout(PROBE_TIMEOUT_MS).emit('get-status', null, (err: Error | null) => resolve(!err));
+      giveUp?.then(() => resolve(false));
+    });
+    // another channel answered on this path, a busy one gets a second try
+    return answered || (pathHolds?.() ? answersProbe(main, giveUp) : false);
+  }
+
+  function ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus> {
     if (ensureInflight) return ensureInflight;
     const run = async (): Promise<TransportStatus> => {
       if (disposed || !currentTarget) return health();
@@ -468,10 +477,7 @@ export function createSocketioTransport(options: SocketioTransportOptions = {}):
         // the query only matters for the next engine open, a slow signer must not hold the probe
         if (resolveQuery) refreshQuery();
         const engine = main.io.engine;
-        const answered = await new Promise<boolean>((resolve) => {
-          main.timeout(PROBE_TIMEOUT_MS).emit('get-status', null, (err: Error | null) => resolve(!err));
-          giveUp?.then(() => resolve(false));
-        });
+        const answered = await answersProbe(main, giveUp, pathHolds);
         // a half-open link only surfaces at the engine ping deadline, up to 45 s after resume
         if (!answered && main.connected && main.io.engine === engine) {
           logger?.debug('ensureAlive: probe unanswered, closing engine');

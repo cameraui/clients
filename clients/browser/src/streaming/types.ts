@@ -53,6 +53,7 @@ export interface ReactiveStream {
   start: () => Promise<void>;
   stop: () => void;
   restart: () => Promise<void>;
+  restartIfStill?: () => void;
   invalidateProbe: () => void;
   setMode: (mode: VideoStreamingMode) => Promise<void>;
   setResolution: (resolution: StreamingRole) => Promise<void>;

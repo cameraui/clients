@@ -12,8 +12,11 @@ const TOKENS: Tokens = { access: 'at' };
 class SilentTransport extends FakeTransport {
   answer: () => void = () => {};
 
-  override ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus> {
+  pathHolds: (() => boolean) | undefined;
+
+  override ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus> {
     this.ensureAliveCalls++;
+    this.pathHolds = pathHolds;
     return new Promise((resolve) => {
       this.answer = () => resolve(this.health());
       giveUp?.then(() => this.emitDown('given up'));
@@ -78,6 +81,19 @@ describe('createPathCheck', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(nats.health().up).toBe(true);
     expect(socketio.health().up).toBe(true);
+  });
+
+  it('tells a slow channel in a routine check that another one answered', async () => {
+    const { nats, socketio, check } = await setup();
+
+    const verdict = check.run(true);
+    expect(nats.pathHolds?.()).toBe(false);
+    socketio.answer();
+    await verdict;
+    expect(nats.pathHolds?.()).toBe(true);
+
+    check.run();
+    expect(nats.pathHolds).toBeUndefined();
   });
 
   it('doubts the path after a second in which nothing answers', async () => {

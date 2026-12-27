@@ -10,8 +10,16 @@ function fakeStream() {
 }
 
 function liveStream(status: StreamStatus, paused = false) {
-  return { status: ref(status), paused: ref(paused), restart: vi.fn(async () => {}), destroy: vi.fn(), stop: vi.fn() } as unknown as ReactiveStream & {
+  return {
+    status: ref(status),
+    paused: ref(paused),
+    restart: vi.fn(async () => {}),
+    restartIfStill: vi.fn(),
+    destroy: vi.fn(),
+    stop: vi.fn(),
+  } as unknown as ReactiveStream & {
     restart: ReturnType<typeof vi.fn>;
+    restartIfStill: ReturnType<typeof vi.fn>;
   };
 }
 
@@ -102,6 +110,21 @@ describe('restarting connected streams', () => {
     expect(standalone.restart).toHaveBeenCalledTimes(1);
     expect(retrying.restart).not.toHaveBeenCalled();
     expect(paused.restart).not.toHaveBeenCalled();
+    manager.clear();
+  });
+
+  it('asks only the connected streams to restart if they stand still', () => {
+    const manager = createStreamManager();
+    const shared = liveStream('connected');
+    const paused = liveStream('connected', true);
+    manager.register('Garage', shared, shallowRef(), shallowRef(), shallowRef(), undefined);
+    manager.register('Yard', paused, shallowRef(), shallowRef(), shallowRef(), undefined);
+
+    manager.restartStill();
+
+    expect(shared.restartIfStill).toHaveBeenCalledTimes(1);
+    expect(shared.restart).not.toHaveBeenCalled();
+    expect(paused.restartIfStill).not.toHaveBeenCalled();
     manager.clear();
   });
 

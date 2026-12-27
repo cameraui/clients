@@ -53,7 +53,7 @@ export interface NatsTransport extends Transport {
   subscribeClient(listener: NatsClientListener): Unsubscribe;
   probeAlive(timeoutMs?: number): Promise<void>;
   forceReconnect(): Promise<void>;
-  ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus>;
+  ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus>;
   dialAgain(): void;
 }
 
@@ -542,9 +542,19 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
     logger?.debug(`forceReconnect: returned after ${Date.now() - t0}ms (up=${status.up})`);
   }
 
+  async function answersProbe(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<boolean> {
+    try {
+      await Promise.race([probeAlive(3_000), rejectAfter(giveUp)]);
+      return true;
+    } catch {
+      // another channel answered on this path, a busy one gets a second try
+      return pathHolds?.() ? answersProbe(giveUp) : false;
+    }
+  }
+
   let ensureInflight: Promise<TransportStatus> | null = null;
 
-  function ensureAlive(giveUp?: Promise<unknown>): Promise<TransportStatus> {
+  function ensureAlive(giveUp?: Promise<unknown>, pathHolds?: () => boolean): Promise<TransportStatus> {
     if (ensureInflight) return ensureInflight;
     const run = async (): Promise<TransportStatus> => {
       if (disposed || !currentTarget || parked) return health();
@@ -564,12 +574,7 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
       // stale can be a heartbeat throttled in a hidden window while the socket still answers
       if (status.up) {
         const probed = proxy;
-        try {
-          await Promise.race([probeAlive(3_000), rejectAfter(giveUp)]);
-          return status;
-        } catch {
-          // proved dead, fall through to the forced redial
-        }
+        if (await answersProbe(giveUp, pathHolds)) return status;
         // the target moved on meanwhile, its new client is dialing already
         if (proxy !== probed) return health();
       }
