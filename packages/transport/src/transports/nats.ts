@@ -154,10 +154,10 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
     refreshTimer = setInterval(() => refreshPool(p), resolveRefreshMs);
   }
 
-  async function resign(reason: string): Promise<void> {
+  async function startOver(reason: string): Promise<void> {
     const target = currentTarget;
     if (!proxy || !target || disposed) return;
-    logger?.debug(`resign (${reason})`);
+    logger?.debug(`startOver (${reason})`);
     const epoch = ++applyEpoch;
     stopStatusMonitor();
     stopRefresh();
@@ -168,7 +168,7 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
     }
     proxy = null;
     notifyClient();
-    markDown(`signature-expired: ${reason}`);
+    markDown(reason);
     try {
       await rebuildClient(target, epoch);
     } catch {
@@ -255,10 +255,15 @@ export function createNatsTransport(options: NatsTransportOptions = {}): NatsTra
       logger?.warn(`permission violation (connection stays up): ${message}`);
       return;
     }
+    // the token is still good, but the server ended what this connId subscribed to and takes only a new one
+    if (message.includes('role changed')) {
+      startOver(message);
+      return;
+    }
     const cls = classifyClose(typeof payload === 'object' && payload !== null ? { ...(payload as object), message } : message);
     if (cls === 'auth-expired') {
       if (resolveServers) {
-        resign(message);
+        startOver(`signature-expired: ${message}`);
         return;
       }
       emitter.emit('auth-error', { message, access: dialAccess });

@@ -328,6 +328,31 @@ describe('nats transport: close codes on a live connection', () => {
     expect(t.health()).toMatchObject({ up: false, lastError: expect.stringMatching(/^forbidden/) });
   });
 
+  it.each([
+    { code: 4401, reason: 'unauthorized: role changed' },
+    { code: 4403, reason: 'forbidden: role changed' },
+  ])('$code after a change of rights dials again at once under a new connId', async ({ code, reason }) => {
+    onDial = (c) => c.open();
+    const t = make();
+    const authErrors = vi.fn();
+    t.on('auth-error', authErrors);
+    await t.apply(A);
+    const live = last();
+    const seen: unknown[] = [];
+    t.subscribeClient((client) => seen.push(client));
+    const closed = Object.assign(new Error(reason), { wsCloseCode: code });
+
+    live.emitStatus({ type: 'error', error: closed, data: closed });
+    await vi.waitFor(() => expect(clients).toHaveLength(2));
+    await vi.waitFor(() => expect(t.health().up).toBe(true));
+
+    expect(live.closed).toBe(true);
+    expect(last().options.connId).not.toBe(live.options.connId);
+    expect(last().servers[0]).toContain(`connId=${String(last().options.connId)}`);
+    expect(seen).toEqual([live, null, last()]);
+    expect(authErrors).not.toHaveBeenCalled();
+  });
+
   it('a refusal reason that already says forbidden is reported once', async () => {
     onDial = (c) => c.open();
     const t = make();
