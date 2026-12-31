@@ -1,4 +1,4 @@
-import type { CameraSource, ProbeStream, StreamingRole } from '@camera.ui/sdk';
+import type { CameraSource, ProbeStream, StreamingRole, StreamingSource } from '@camera.ui/sdk';
 import type { MaybeRefOrGetter, Ref } from 'vue';
 import type { ReactiveCameraDevice } from '../types.js';
 
@@ -8,7 +8,7 @@ export type ActiveStreamingMode = Exclude<VideoStreamingMode, 'auto'> | 'mjpeg';
 
 export type StreamStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error' | 'unsupported' | 'closed';
 
-export type StreamDegradeReason = 'codec';
+export type StreamDegradeReason = 'codec' | 'connection';
 
 export type StreamConnectionPath = 'direct' | 'relay' | 'tunnel';
 
@@ -17,7 +17,7 @@ export interface StreamState {
   activeMode: ActiveStreamingMode;
   requestedMode: VideoStreamingMode;
   activeResolution: StreamingRole;
-  requestedResolution: StreamingRole;
+  requestedResolution: StreamingSource;
   source: CameraSource | undefined;
   hasVideo: boolean;
   hasAudio: boolean;
@@ -31,7 +31,7 @@ export interface ReactiveStream {
   readonly activeMode: Ref<ActiveStreamingMode>;
   readonly requestedMode: Ref<VideoStreamingMode>;
   readonly activeResolution: Ref<StreamingRole>;
-  readonly requestedResolution: Ref<StreamingRole>;
+  readonly requestedResolution: Ref<StreamingSource>;
   readonly degradedFrom: Ref<StreamingRole | null>;
   readonly degradeReason: Ref<StreamDegradeReason | null>;
   readonly source: Ref<CameraSource | undefined>;
@@ -40,6 +40,7 @@ export interface ReactiveStream {
   readonly hasBackchannel: Ref<boolean>;
   readonly hasMicrophone?: Readonly<Ref<boolean>>;
   readonly isPlaying: Ref<boolean>;
+  readonly adjusting?: Readonly<Ref<boolean>>;
   readonly stalled?: Ref<boolean>;
   readonly connectionPath?: Readonly<Ref<StreamConnectionPath | undefined>>;
   readonly webrtcUnreachable?: Readonly<Ref<boolean>>;
@@ -56,7 +57,7 @@ export interface ReactiveStream {
   restartIfStill?: () => void;
   invalidateProbe: () => void;
   setMode: (mode: VideoStreamingMode) => Promise<void>;
-  setResolution: (resolution: StreamingRole) => Promise<void>;
+  setResolution: (resolution: StreamingSource) => Promise<void>;
   setMicrophone: (track: MediaStreamTrack | null) => Promise<void>;
   setMuted: (muted: boolean) => void;
   play: () => Promise<void>;
@@ -67,7 +68,7 @@ export interface StreamOptions {
   camera: MaybeRefOrGetter<ReactiveCameraDevice | undefined>;
   videoElement: MaybeRefOrGetter<HTMLVideoElement | undefined | null>;
   mode?: MaybeRefOrGetter<VideoStreamingMode>;
-  resolution?: MaybeRefOrGetter<StreamingRole>;
+  resolution?: MaybeRefOrGetter<StreamingSource>;
   autoStart?: boolean;
   manageLifecycle?: boolean;
   wsReconnectTimeout?: number;
@@ -75,7 +76,7 @@ export interface StreamOptions {
 }
 
 export interface Go2RTCMessageBase {
-  type: 'mse' | 'mjpeg' | 'webrtc/candidate' | 'webrtc/answer' | 'webrtc/offer' | 'error';
+  type: 'mse' | 'mjpeg' | 'webrtc/candidate' | 'webrtc/answer' | 'webrtc/offer' | 'error' | 'ping' | 'pong';
 }
 
 export interface MSEMessage extends Go2RTCMessageBase {
@@ -109,7 +110,11 @@ export interface ErrorMessage extends Go2RTCMessageBase {
   value: string;
 }
 
-export type Go2RTCMessage = MSEMessage | MJPEGMessage | WebRTCMessage | ErrorMessage;
+export interface PingMessage extends Go2RTCMessageBase {
+  type: 'ping' | 'pong';
+}
+
+export type Go2RTCMessage = MSEMessage | MJPEGMessage | WebRTCMessage | ErrorMessage | PingMessage;
 
 export type Go2RTCWsMessage = WebRTCOfferMessage | WebRTCCandidateMessage | MSEMessage | MJPEGMessage;
 

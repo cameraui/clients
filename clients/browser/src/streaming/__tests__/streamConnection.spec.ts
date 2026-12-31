@@ -3,6 +3,8 @@ import { effectScope, ref } from 'vue';
 
 import { setAudioSessionUse } from '../audioSession.js';
 import { STREAM_CONFIG } from '../config.js';
+import { testLink } from '../linkTest.js';
+import { holdFrame } from '../stillFrame.js';
 import { StreamConnection } from '../streamConnection.js';
 import { canPlayH265, reportH265DecodeFailure } from '../utils.js';
 import {
@@ -24,7 +26,7 @@ import {
   videoFrame,
 } from './fakes.js';
 
-import type { CameraSource, ProbeStream } from '@camera.ui/sdk';
+import type { CameraSource, ProbeStream, StreamingSource } from '@camera.ui/sdk';
 import type { ReactiveCameraDevice } from '../../types.js';
 import type { VideoStreamingMode } from '../types.js';
 import type { FakeCandidatePair, FakeWsHandle } from './fakes.js';
@@ -37,6 +39,8 @@ const tab = vi.hoisted(() => ({
 
 vi.mock('../../composables/useCameraUi.js', () => ({ useCameraUi: () => ctx }));
 vi.mock('../audioSession.js', () => ({ setAudioSessionUse: vi.fn() }));
+vi.mock('../linkTest.js', () => ({ testLink: vi.fn() }));
+vi.mock('../stillFrame.js', () => ({ holdFrame: vi.fn() }));
 vi.mock('../../server/index.js', () => ({ createSourceName: (camera: string, source: string) => `${camera}_${source}` }));
 vi.mock('../utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils.js')>();
@@ -71,9 +75,18 @@ const PROBE_WITH_TALK: ProbeStream = {
   ],
 } as ProbeStream;
 
-function setup(options: { mode?: VideoStreamingMode; sources?: CameraSource[]; probe?: ProbeStream; iceServers?: RTCIceServer[] } = {}) {
+interface SetupOptions {
+  mode?: VideoStreamingMode;
+  resolution?: StreamingSource;
+  endpoint?: string;
+  sources?: CameraSource[];
+  probe?: ProbeStream;
+  iceServers?: RTCIceServer[];
+}
+
+function setup(options: SetupOptions = {}) {
   const ws = new FakeWsTransport();
-  const target = ref({ endpoint: { url: 'http://nvr.local' }, tokens: { access: 'token' } });
+  const target = ref({ endpoint: { url: options.endpoint ?? 'http://nvr.local' }, tokens: { access: 'token' } });
   ctx.target = target;
   ctx.wsTransport = ws;
   ctx.iceServers = options.iceServers ? ref(options.iceServers) : undefined;
@@ -85,7 +98,16 @@ function setup(options: { mode?: VideoStreamingMode; sources?: CameraSource[]; p
   } as unknown as ReactiveCameraDevice;
   const video = new FakeVideo();
   const scope = effectScope();
-  const conn = scope.run(() => new StreamConnection({ camera, videoElement: video as unknown as HTMLVideoElement, mode: options.mode ?? 'mse', autoStart: false }))!;
+  const conn = scope.run(
+    () =>
+      new StreamConnection({
+        camera,
+        videoElement: video as unknown as HTMLVideoElement,
+        mode: options.mode ?? 'mse',
+        resolution: options.resolution,
+        autoStart: false,
+      }),
+  )!;
   return { conn, ws, video, scope, target, camera, probeStream: vi.mocked(camera.probeStream) };
 }
 
@@ -2394,6 +2416,151 @@ describe('StreamConnection MJPEG', () => {
 
     expect(conn.status.value).toBe('unsupported');
     expect(ws.handles).toHaveLength(0);
+    scope.stop();
+  });
+});
+
+describe('StreamConnection auto quality', () => {
+  const SOURCES = ['high', 'mid', 'low'].map((name) => ({ _id: name, name, role: `${name}-resolution`, videoCodec: 'H264' })) as CameraSource[];
+  const release = vi.fn();
+  let servers = 0;
+
+  beforeEach(() => {
+    release.mockClear();
+    vi.mocked(holdFrame).mockReset().mockResolvedValue(release);
+    vi.mocked(testLink).mockReset().mockResolvedValue(true);
+  });
+
+  function setupAuto(options: SetupOptions = {}) {
+    return setup({ sources: SOURCES, resolution: 'auto', endpoint: `http://nvr-${++servers}.local`, ...options });
+  }
+
+  // answers and media wait in the same queue
+  async function slowWay(handle: FakeWsHandle, seconds: number): Promise<void> {
+    for (let i = 0; i < seconds; i++) {
+      handle.serverBinary(videoFrame(i, 2));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+  }
+
+  async function freeWay(handle: FakeWsHandle, video: FakeVideo, seconds: number): Promise<void> {
+    for (let i = 5; i < 5 + seconds * 25 && !handle.disposed; i++) {
+      handle.serverText({ type: 'pong' });
+      handle.serverBinary(videoFrame(i, 2));
+      await vi.advanceTimersByTimeAsync(40);
+      video.advance(40);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+  }
+
+  async function playing(options: SetupOptions = {}) {
+    const stream = setupAuto(options);
+    await stream.conn.start();
+    await playMse(stream.ws.handles[0], stream.video);
+    stream.ws.handles[0].serverText({ type: 'pong' });
+    return stream;
+  }
+
+  const sourceOf = (handle: FakeWsHandle) => handle.spec.query?.src;
+
+  it('changes the source and keeps the last picture until the next one', async () => {
+    const { conn, ws, video, scope } = await playing();
+    expect(sourceOf(ws.handles[0])).toBe('Garage_high');
+    expect(conn.degradedFrom.value).toBeNull();
+
+    await slowWay(ws.handles[0], 6);
+    expect(ws.handles).toHaveLength(2);
+    expect(sourceOf(ws.handles[1])).toBe('Garage_mid');
+    expect(conn.activeResolution.value).toBe('mid-resolution');
+    expect(conn.degradedFrom.value).toBe('high-resolution');
+    expect(conn.degradeReason.value).toBe('connection');
+    expect(conn.adjusting.value).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+
+    await playMse(ws.handles[1], video);
+    expect(conn.isPlaying.value).toBe(true);
+    expect(conn.adjusting.value).toBe(false);
+    expect(release).toHaveBeenCalledTimes(1);
+    scope.stop();
+  });
+
+  it('goes back up after a test that passed', async () => {
+    const { conn, ws, video, scope } = await playing();
+    await slowWay(ws.handles[0], 6);
+    await playMse(ws.handles[1], video);
+
+    await freeWay(ws.handles[1], video, 70);
+    expect(vi.mocked(testLink).mock.calls[0][0]).toMatchObject({ sourceName: 'Garage_high', mode: 'mse' });
+    expect(sourceOf(ws.handles[2])).toBe('Garage_high');
+    expect(conn.degradedFrom.value).toBeNull();
+    expect(conn.degradeReason.value).toBeNull();
+    scope.stop();
+  });
+
+  it('goes straight to the smallest source while there is no picture yet', async () => {
+    vi.mocked(holdFrame).mockResolvedValue(undefined);
+    const { conn, ws, scope } = setupAuto();
+    await conn.start();
+    ws.handles[0].serverOpen();
+    ws.handles[0].serverText({ type: 'pong' });
+    await vi.advanceTimersByTimeAsync(6000);
+
+    expect(sourceOf(ws.handles[1])).toBe('Garage_low');
+    expect(conn.adjusting.value).toBe(false);
+    scope.stop();
+  });
+
+  it('starts the next stream where this one ended', async () => {
+    const { conn, ws, scope, target } = await playing();
+    await slowWay(ws.handles[0], 6);
+    conn.stop();
+    scope.stop();
+
+    const next = setupAuto({ endpoint: target.value.endpoint.url });
+    await next.conn.start();
+    expect(sourceOf(next.ws.handles[0])).toBe('Garage_mid');
+    expect(next.conn.degradeReason.value).toBe('connection');
+    next.scope.stop();
+  });
+
+  it('leaves a chosen quality alone', async () => {
+    const { conn, ws, scope } = await playing({ resolution: 'high-resolution' });
+    await slowWay(ws.handles[0], 6);
+
+    expect(conn.activeResolution.value).toBe('high-resolution');
+    expect(ws.handles[0].sentMessages().filter((m) => m.type === 'ping')).toHaveLength(0);
+    scope.stop();
+  });
+
+  it('does not interrupt a conversation', async () => {
+    const { conn, ws, scope } = await playing({ probe: PROBE_WITH_TALK });
+    await conn.setMicrophone(MIC);
+    await slowWay(ws.handles[0], 6);
+
+    expect(conn.activeResolution.value).toBe('high-resolution');
+    scope.stop();
+  });
+
+  it('stays on the connection it found when the mode is automatic too', async () => {
+    const { conn, ws, video, scope } = setupAuto({ mode: 'auto' });
+    await conn.start();
+    const peer = await playWebRTC(ws.handles[0], video);
+    let received = 0;
+    peer.getStats = async () => new Map([['video', { type: 'inbound-rtp', kind: 'video', packetsReceived: (received += 80), packetsLost: received / 4 }]]);
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(sourceOf(ws.handles[1])).toBe('Garage_mid');
+    ws.handles[1].serverOpen();
+    await settle();
+    expect(offers(ws.handles[1])).toBe(1);
+    expect(mseRequests(ws.handles[1])).toBe(0);
+    scope.stop();
+  });
+
+  it('answers the pings of the server', async () => {
+    const { ws, scope } = await playing();
+    ws.handles[0].serverText({ type: 'ping' });
+    expect(ws.handles[0].sentMessages().filter((m) => m.type === 'pong')).toHaveLength(1);
     scope.stop();
   });
 });

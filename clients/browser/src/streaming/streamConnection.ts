@@ -8,10 +8,14 @@ import { useCameraUi } from '../composables/useCameraUi.js';
 import { DEFAULT_TAB_PAUSE_MS, useTabVisibility } from '../composables/useTabVisibility.js';
 import { createSourceName } from '../server/index.js';
 import { setAudioSessionUse } from './audioSession.js';
+import { AutoQuality, startingRole } from './autoQuality.js';
 import { STREAM_CONFIG } from './config.js';
+import { createLinkLoad } from './linkLoad.js';
+import { testLink } from './linkTest.js';
 import { createMJPEGHandler, isJpegFrame } from './mjpeg.js';
 import { chaseLiveEdge, createMSEHandler, playVideo } from './mse.js';
 import { relayFirstAddress } from './relayFirst.js';
+import { holdFrame } from './stillFrame.js';
 import {
   abortableSleep,
   canPlayH265,
@@ -24,22 +28,29 @@ import {
 } from './utils.js';
 import { createBackchannelHandler, createWebRTCHandler, processWebRTCMessage } from './webrtc.js';
 
-import type { CameraSource, ProbeStream, StreamingRole } from '@camera.ui/sdk';
+import type { CameraSource, ProbeStream, StreamingRole, StreamingSource } from '@camera.ui/sdk';
 import type { ConnectionTarget } from '@camera.ui/transport';
 import type { WsCloseInfo, WsHandle, WsTransport } from '@camera.ui/transport/transports/ws';
 import type { ComputedRef, MaybeRefOrGetter, Ref, ShallowRef } from 'vue';
 import type { ReactiveCameraDevice } from '../types.js';
+import type { LinkLoad } from './linkLoad.js';
 import type { MJPEGHandler } from './mjpeg.js';
 import type { MSEErrorPhase, MSEHandler } from './mse.js';
 import type { ActiveStreamingMode, Go2RTCMessage, ReactiveStream, StreamConnectionPath, StreamDegradeReason, StreamStatus, VideoStreamingMode } from './types.js';
 import type { BackchannelHandler, WebRTCHandler } from './webrtc.js';
+
+interface SourceChoice {
+  source: CameraSource;
+  effectiveResolution: StreamingRole;
+  degradedFrom: StreamingRole | null;
+}
 
 export interface StreamConnectionOptions {
   camera: MaybeRefOrGetter<ReactiveCameraDevice | undefined>;
   videoElement: MaybeRefOrGetter<HTMLVideoElement | undefined | null>;
   containerElement?: MaybeRefOrGetter<HTMLElement | undefined | null>;
   mode?: MaybeRefOrGetter<VideoStreamingMode>;
-  resolution?: MaybeRefOrGetter<StreamingRole>;
+  resolution?: MaybeRefOrGetter<StreamingSource>;
   autoStart?: boolean;
 }
 
@@ -58,6 +69,8 @@ const DOUBT_FOR = 5_000;
 const HAVE_CURRENT_DATA = 2;
 const PROBE_WAIT_MS = 2_000;
 const WEBRTC_RETRY_DELAYS = [30_000, 120_000, 600_000];
+const ADJUSTING_MAX_MS = 5_000;
+const RESOLUTION_ORDER: StreamingRole[] = ['high-resolution', 'mid-resolution', 'low-resolution'];
 
 type VideoWithFrameCallback = HTMLVideoElement & {
   requestVideoFrameCallback?: (callback: () => void) => number;
@@ -83,7 +96,7 @@ export class StreamConnection implements ReactiveStream {
   public readonly activeMode: Ref<ActiveStreamingMode>;
   public readonly requestedMode: Ref<VideoStreamingMode>;
   public readonly activeResolution: Ref<StreamingRole>;
-  public readonly requestedResolution: Ref<StreamingRole>;
+  public readonly requestedResolution: Ref<StreamingSource>;
   public readonly degradedFrom: Ref<StreamingRole | null>;
   public readonly degradeReason: Ref<StreamDegradeReason | null>;
   public readonly source: ShallowRef<CameraSource | undefined>;
@@ -92,6 +105,7 @@ export class StreamConnection implements ReactiveStream {
   public readonly hasBackchannel: Ref<boolean>;
   public readonly hasMicrophone: ComputedRef<boolean>;
   public readonly isPlaying: Ref<boolean>;
+  public readonly adjusting: Ref<boolean>;
   public readonly stalled: Ref<boolean>;
   public readonly connectionPath: ComputedRef<StreamConnectionPath | undefined>;
   public readonly webrtcUnreachable: Ref<boolean>;
@@ -156,6 +170,11 @@ export class StreamConnection implements ReactiveStream {
   private webrtcRetries = 0;
   private webrtcRetryDue = false;
   private webrtcPlayingSince: number | undefined;
+  private autoRole: StreamingRole = 'high-resolution';
+  private modeToKeep: ActiveStreamingMode | undefined;
+  private linkLoad: LinkLoad | undefined;
+  private releaseFrame: (() => void) | undefined;
+  private readonly autoQuality: AutoQuality;
 
   private offTabVisible: (() => void) | undefined;
   private offTabPaused: (() => void) | undefined;
@@ -172,6 +191,8 @@ export class StreamConnection implements ReactiveStream {
   private stopDisconnectGrace!: () => void;
   private startWebRTCRetry!: () => void;
   private stopWebRTCRetry!: () => void;
+  private startAdjustingLimit!: () => void;
+  private stopAdjustingLimit!: () => void;
 
   constructor(options: StreamConnectionOptions) {
     this.options = options;
@@ -197,6 +218,7 @@ export class StreamConnection implements ReactiveStream {
     this.hasBackchannel = ref(false);
     this.hasMicrophone = computed(() => this.micTrack.value !== null);
     this.isPlaying = ref(false);
+    this.adjusting = ref(false);
     this.stalled = ref(false);
     this.webrtcUnreachable = ref(false);
     this.error = ref<Error | undefined>();
@@ -206,7 +228,7 @@ export class StreamConnection implements ReactiveStream {
     this.nativeWidth = ref(0);
     this.nativeHeight = ref(0);
     this.requestedMode = ref<VideoStreamingMode>(toValue(options.mode) ?? 'auto');
-    this.requestedResolution = ref<StreamingRole>(toValue(options.resolution) ?? 'high-resolution');
+    this.requestedResolution = ref<StreamingSource>(toValue(options.resolution) ?? 'high-resolution');
 
     this.camera = computed(() => toValue(options.camera));
     this.videoElement = computed(() => toValue(options.videoElement));
@@ -215,6 +237,18 @@ export class StreamConnection implements ReactiveStream {
     this.connectionPath = computed(() => {
       if (this.status.value !== 'connected') return undefined;
       return this.activeMode.value === 'mse' || this.activeMode.value === 'mjpeg' ? 'tunnel' : this.webrtcPath.value;
+    });
+
+    this.autoQuality = new AutoQuality({
+      path: () => this.target.value?.endpoint.url,
+      canSwitch: () => this.canAdjust(),
+      overloaded: async () => this.linkLoad?.overloaded(),
+      lower: () => this.lowerRole(),
+      higher: () => this.neighbourRole(-1),
+      test: (role, signal) => this.testRole(role, signal),
+      change: (role) => {
+        this.changeAutoRole(role);
+      },
     });
 
     this.scope.run(() => {
@@ -291,6 +325,8 @@ export class StreamConnection implements ReactiveStream {
         { immediate: false },
       );
 
+      const adjustingLimit = useTimeoutFn(() => (this.adjusting.value = false), ADJUSTING_MAX_MS, { immediate: false });
+
       this.startWsConnectTimeout = wsConnectTimeout.start;
       this.stopWsConnectTimeout = wsConnectTimeout.stop;
       this.startConnectTimeout = connectTimeout.start;
@@ -301,6 +337,8 @@ export class StreamConnection implements ReactiveStream {
       this.stopDisconnectGrace = disconnectGrace.stop;
       this.startWebRTCRetry = webrtcRetry.start;
       this.stopWebRTCRetry = webrtcRetry.stop;
+      this.startAdjustingLimit = adjustingLimit.start;
+      this.stopAdjustingLimit = adjustingLimit.stop;
 
       this.setupWatchers();
 
@@ -408,6 +446,7 @@ export class StreamConnection implements ReactiveStream {
     const gen = ++this.connectionGeneration;
 
     this.triedSourceIds.clear();
+    this.autoRole = startingRole(this.target.value?.endpoint.url);
     this.failures = 0;
     this.playingSince = undefined;
     this.status.value = 'connecting';
@@ -482,6 +521,7 @@ export class StreamConnection implements ReactiveStream {
     ++this.connectionGeneration;
     this.status.value = 'closed';
     this.isPlaying.value = false;
+    this.endAdjusting();
     this.cleanup();
   }
 
@@ -504,10 +544,11 @@ export class StreamConnection implements ReactiveStream {
     }
   }
 
-  public async setResolution(resolution: StreamingRole): Promise<void> {
+  public async setResolution(resolution: StreamingSource): Promise<void> {
     if (this.requestedResolution.value === resolution) return;
 
     this.requestedResolution.value = resolution;
+    this.autoRole = startingRole(this.target.value?.endpoint.url);
 
     if (this.status.value === 'unsupported') {
       this.stop();
@@ -515,19 +556,7 @@ export class StreamConnection implements ReactiveStream {
       return;
     }
 
-    const result = this.getSourceForResolution(resolution);
-
-    if (result && result !== 'unsupported' && result.source._id !== this.source.value?._id) {
-      this.source.value = result.source;
-      this.activeResolution.value = result.effectiveResolution;
-      this.degradedFrom.value = result.degradedFrom;
-      this.degradeReason.value = result.degradedFrom ? 'codec' : null;
-
-      // a socket is dialled for one source, also while it still connects
-      if (this.status.value === 'connected' || this.wsHandle) {
-        await this.restart();
-      }
-    }
+    await this.applyResolution();
   }
 
   public async setMicrophone(track: MediaStreamTrack | null): Promise<void> {
@@ -621,6 +650,73 @@ export class StreamConnection implements ReactiveStream {
     this.probeInFlight = undefined;
   }
 
+  private async applyResolution(): Promise<void> {
+    const result = this.getSourceForResolution(this.wantedRole());
+    if (!result || result === 'unsupported') return;
+
+    const changed = result.source._id !== this.source.value?._id;
+    this.applySource(result);
+
+    // a socket is dialled for one source, also while it still connects
+    if (changed && (this.status.value === 'connected' || this.wsHandle)) {
+      await this.restart();
+    }
+  }
+
+  private canAdjust(): boolean {
+    const video = this.videoElement.value;
+    // a restart ends the talk path and may close picture-in-picture
+    return !!video && !isPageHidden() && !this.paused.value && !isVideoInPictureInPicture(video) && !this.micTrack.value;
+  }
+
+  private async changeAutoRole(role: StreamingRole): Promise<void> {
+    log.debug(`auto quality: ${this.activeResolution.value} to ${role}`);
+    this.autoRole = role;
+    const gen = this.connectionGeneration;
+
+    const video = this.videoElement.value;
+    const release = video && (await holdFrame(video, this.containerElement.value));
+    if (gen !== this.connectionGeneration || this.requestedResolution.value !== 'auto') {
+      release?.();
+      return;
+    }
+    if (release) {
+      this.releaseFrame?.();
+      this.releaseFrame = release;
+      this.adjusting.value = true;
+    }
+    if (this.adjusting.value) this.startAdjustingLimit();
+    if (this.requestedMode.value === 'auto') this.modeToKeep = this.activeMode.value;
+    await this.applyResolution();
+  }
+
+  private endAdjusting(): void {
+    this.stopAdjustingLimit();
+    this.adjusting.value = false;
+    this.modeToKeep = undefined;
+    this.releaseFrame?.();
+    this.releaseFrame = undefined;
+  }
+
+  private testRole(role: StreamingRole, signal: AbortSignal): Promise<boolean | undefined> {
+    const cam = this.camera.value;
+    const source = cam?.sources.value.find((s) => s.role === role);
+    if (!cam || !source) return Promise.resolve(undefined);
+
+    const playing = this.activeMode.value === 'mjpeg' ? 'mse' : this.activeMode.value;
+    return testLink({
+      wsTransport: this.wsTransport,
+      iceServers: this.iceServers?.value,
+      sourceName: this.sourceNameOf(cam, source),
+      mode: source.videoCodec === 'JPEG' ? 'mjpeg' : playing,
+      signal,
+    });
+  }
+
+  private sourceNameOf(cam: ReactiveCameraDevice, source: CameraSource): string {
+    return createSourceName(cam.name.value, source.name ?? source.role ?? source._id);
+  }
+
   private async reconnect(delayMs: number, waitStatus: 'reconnecting' | 'error' = 'reconnecting'): Promise<void> {
     this.status.value = waitStatus;
     this.isPlaying.value = false;
@@ -708,6 +804,7 @@ export class StreamConnection implements ReactiveStream {
       (next, prev) => {
         if (!next || !prev || next === prev) return;
         if (this.status.value === 'idle' || this.status.value === 'closed') return;
+        this.autoRole = startingRole(next);
         this.restart();
       },
     );
@@ -801,6 +898,16 @@ export class StreamConnection implements ReactiveStream {
     );
     this.stopWatchers.push(stopHealthWatch);
 
+    const stopAutoQualityWatch = watch(
+      () => this.requestedResolution.value === 'auto' && ['connecting', 'connected', 'reconnecting'].includes(this.status.value),
+      (active) => {
+        if (active) this.autoQuality.start();
+        else this.autoQuality.stop();
+      },
+      { immediate: true },
+    );
+    this.stopWatchers.push(stopAutoQualityWatch, () => this.autoQuality.stop());
+
     const stopPathWatch = watch(this.connectionPath, (path) => {
       if (path) log.debug(`connection path: ${path}`);
     });
@@ -874,30 +981,44 @@ export class StreamConnection implements ReactiveStream {
     return canPlayH265('webrtc');
   }
 
-  // prettier-ignore
-  private getSourceForResolution(resolution: StreamingRole):
-    | {
-      source: CameraSource;
-      effectiveResolution: StreamingRole;
-      degradedFrom: StreamingRole | null;
+  private wantedRole(): StreamingRole {
+    const requested = this.requestedResolution.value;
+    return requested === 'auto' ? this.autoRole : requested;
+  }
+
+  private neighbourRole(step: 1 | -1): StreamingRole | undefined {
+    for (let i = RESOLUTION_ORDER.indexOf(this.activeResolution.value) + step; i >= 0 && i < RESOLUTION_ORDER.length; i += step) {
+      if (this.playableSource(RESOLUTION_ORDER[i])) return RESOLUTION_ORDER[i];
     }
-    | 'unsupported'
-    | undefined {
+    return undefined;
+  }
+
+  private lowerRole(): StreamingRole | undefined {
+    let role = this.neighbourRole(1);
+    // a way too slow for the first picture is far too slow, the steps between would only take longer
+    if (role && !this.isPlaying.value) role = RESOLUTION_ORDER.findLast((r) => this.playableSource(r)) ?? role;
+    return role;
+  }
+
+  private playableSource(role: StreamingRole): CameraSource | undefined {
+    return this.camera.value?.sources.value.find((source) => source.role === role && this.isSourcePlayable(source));
+  }
+
+  private getSourceForResolution(resolution: StreamingRole): SourceChoice | 'unsupported' | undefined {
     const cam = this.camera.value;
     if (!cam) return undefined;
 
-    const resolutionOrder: StreamingRole[] = ['high-resolution', 'mid-resolution', 'low-resolution'];
-    const startIndex = Math.max(0, resolutionOrder.indexOf(resolution));
+    const startIndex = Math.max(0, RESOLUTION_ORDER.indexOf(resolution));
 
     let skippedUnplayable = false;
-    for (let i = startIndex; i < resolutionOrder.length; i++) {
-      const src = cam.sources.value.find((s) => s.role === resolutionOrder[i]);
+    for (let i = startIndex; i < RESOLUTION_ORDER.length; i++) {
+      const src = cam.sources.value.find((s) => s.role === RESOLUTION_ORDER[i]);
       if (!src) continue;
       if (!this.isSourcePlayable(src)) {
         skippedUnplayable = true;
         continue;
       }
-      return { source: src, effectiveResolution: resolutionOrder[i], degradedFrom: skippedUnplayable ? resolution : null };
+      return { source: src, effectiveResolution: RESOLUTION_ORDER[i], degradedFrom: skippedUnplayable ? resolution : null };
     }
 
     const fallback = cam.streamSource.value;
@@ -910,22 +1031,35 @@ export class StreamConnection implements ReactiveStream {
     return undefined;
   }
 
+  private applySource(choice: SourceChoice): void {
+    this.source.value = choice.source;
+    this.activeResolution.value = choice.effectiveResolution;
+    this.degradedFrom.value = choice.degradedFrom;
+    this.degradeReason.value = choice.degradedFrom ? 'codec' : null;
+    if (this.requestedResolution.value !== 'auto') return;
+
+    const best = this.getSourceForResolution('high-resolution');
+    if (best && best !== 'unsupported' && best.source._id !== choice.source._id) {
+      this.degradedFrom.value = best.effectiveResolution;
+      this.degradeReason.value = 'connection';
+    }
+  }
+
   private initializeSource(): boolean | 'unsupported' {
-    const result = this.getSourceForResolution(this.requestedResolution.value);
+    const result = this.getSourceForResolution(this.wantedRole());
     if (!result) return false;
     if (result === 'unsupported') return 'unsupported';
 
-    this.source.value = result.source;
-    this.activeResolution.value = result.effectiveResolution;
-    this.degradedFrom.value = result.degradedFrom;
-    this.degradeReason.value = result.degradedFrom ? 'codec' : null;
+    this.applySource(result);
 
     if (this.probedSourceId && this.probedSourceId !== result.source._id) {
       this.probeInfo.value = undefined;
       this.probedSourceId = undefined;
-      this.hasVideo.value = false;
-      this.hasAudio.value = false;
-      this.hasBackchannel.value = false;
+      if (!this.adjusting.value) {
+        this.hasVideo.value = false;
+        this.hasAudio.value = false;
+        this.hasBackchannel.value = false;
+      }
     }
     return true;
   }
@@ -1064,8 +1198,7 @@ export class StreamConnection implements ReactiveStream {
       return;
     }
 
-    const sourceNamePart = this.source.value.name ?? this.source.value.role ?? this.source.value._id;
-    const sourceName = createSourceName(cam.name.value, sourceNamePart);
+    const sourceName = this.sourceNameOf(cam, this.source.value);
 
     this.connectToken = this.target.value.tokens.access;
     this.rejectedToken = undefined;
@@ -1085,6 +1218,12 @@ export class StreamConnection implements ReactiveStream {
       binaryType: 'arraybuffer',
     });
 
+    this.linkLoad = createLinkLoad({
+      peer: () => (this.activeMode.value !== 'mse' && this.webrtcHandler?.isConnected ? this.webrtcHandler.pc : undefined),
+      video: () => this.videoElement.value,
+      ping: () => this.sendWsMessage({ type: 'ping' }),
+    });
+
     this.wsHandle.on('open', () => this.handleWsOpen());
     this.wsHandle.on('close', (info) => this.handleWsClose(info));
     this.wsHandle.on('message', (ev) => this.handleWsMessage(ev));
@@ -1094,16 +1233,17 @@ export class StreamConnection implements ReactiveStream {
   private disconnectWebSocket(): void {
     this.stopWsConnectTimeout();
     this.streamRequested = false;
+    this.linkLoad = undefined;
     if (this.wsHandle) {
       this.wsHandle.dispose();
       this.wsHandle = undefined;
     }
   }
 
-  private sendWsMessage(msg: object): void {
-    if (this.wsHandle?.readyState === WebSocket.OPEN) {
-      this.wsHandle.send(JSON.stringify(msg));
-    }
+  private sendWsMessage(msg: object): boolean {
+    if (this.wsHandle?.readyState !== WebSocket.OPEN) return false;
+    this.wsHandle.send(JSON.stringify(msg));
+    return true;
   }
 
   private handleWsOpen(): void {
@@ -1111,6 +1251,8 @@ export class StreamConnection implements ReactiveStream {
 
     this.stopWsConnectTimeout();
     this.status.value = 'connecting';
+    // the answer before any media tells how long the way takes when it is free
+    if (this.requestedResolution.value === 'auto') this.linkLoad?.ask();
 
     // WebRTC or MSE and the talk path follow the probe
     const handle = this.wsHandle;
@@ -1182,7 +1324,11 @@ export class StreamConnection implements ReactiveStream {
         return;
       }
       this.handleMessage(msg);
-    } else if (this.mjpegHandler && isJpegFrame(ev.data)) {
+      return;
+    }
+
+    this.linkLoad?.noteData();
+    if (this.mjpegHandler && isJpegFrame(ev.data)) {
       this.mjpegHandler.appendFrame(ev.data);
     } else {
       (this.mseHandler ?? this.audioHandler)?.appendBuffer(ev.data);
@@ -1218,6 +1364,14 @@ export class StreamConnection implements ReactiveStream {
 
       case 'mjpeg':
         if (this.mjpegHandler) this.status.value = 'connected';
+        break;
+
+      case 'ping':
+        this.sendWsMessage({ type: 'pong' });
+        break;
+
+      case 'pong':
+        this.linkLoad?.notePong();
         break;
 
       case 'error':
@@ -1545,21 +1699,22 @@ export class StreamConnection implements ReactiveStream {
   private startAutoMode(): void {
     if (this.abortController.signal.aborted) return;
 
+    const keep = this.modeToKeep;
+    this.modeToKeep = undefined;
+    const unreachable = keep === 'mse' && this.webrtcUnreachable.value;
+
     // without a probe both paths start and the runtime decides
     const probe = this.probeInfo.value;
-    if (probe) {
-      const compatibility = checkWebRTCCompatibility(probe);
-
-      if (!compatibility.compatible) {
-        this.activeMode.value = 'mse';
-        this.startMSE();
-        return;
-      }
+    if (unreachable || (probe && !checkWebRTCCompatibility(probe).compatible)) {
+      this.activeMode.value = 'mse';
+      this.startMSE();
+      if (unreachable) this.startWebRTCRetry();
+      return;
     }
 
     // WebRTC first, so an MSE setup that fails synchronously only drops MSE
     this.startWebRTC('webrtc');
-    this.startMSE();
+    if (keep !== 'webrtc') this.startMSE();
   }
 
   private sourceIsMjpeg(): boolean {
@@ -1654,6 +1809,7 @@ export class StreamConnection implements ReactiveStream {
     if (!this.isPlaying.value) {
       this.isPlaying.value = true;
       this.playingSince = performance.now();
+      this.endAdjusting();
     }
   }
 

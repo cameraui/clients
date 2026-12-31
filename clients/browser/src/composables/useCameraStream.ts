@@ -2,6 +2,7 @@ import { tryOnScopeDispose } from '@vueuse/core';
 import { computed, onBeforeUnmount, ref, shallowRef, toValue, watch } from 'vue';
 
 import { createActivityMode } from '../streaming/activityMode.js';
+import { captureFrame } from '../streaming/stillFrame.js';
 import { createStreamConnection } from '../streaming/streamConnection.js';
 import { streamManager } from '../streaming/streamManager.js';
 import { isVideoInPictureInPicture } from '../streaming/utils.js';
@@ -9,18 +10,17 @@ import { useCameraById } from './useCameraById.js';
 import { useCameraUi } from './useCameraUi.js';
 import { useCuiFullscreen } from './useFullscreen.js';
 
-import type { StreamingRole } from '@camera.ui/sdk';
+import type { StreamingRole, StreamingSource } from '@camera.ui/sdk';
 import type { ComputedRef, HTMLAttributes, MaybeRefOrGetter, Ref, ShallowRef, WatchStopHandle } from 'vue';
 import type { ActivityModeConfig, CameraActivityMode } from '../streaming/activityMode.js';
 import type { StreamConnection } from '../streaming/streamConnection.js';
 import type { CachedStreamEntry } from '../streaming/streamManager.js';
-import type { ActiveStreamingMode, ReactiveStream, StreamConnectionPath, StreamStatus, VideoStreamingMode } from '../streaming/types.js';
+import type { ActiveStreamingMode, ReactiveStream, StreamConnectionPath, StreamDegradeReason, StreamStatus, VideoStreamingMode } from '../streaming/types.js';
 import type { ReactiveCameraDevice } from '../types.js';
 
 const AUTO_STAGGER_STEP_MS = 25;
 const AUTO_STAGGER_RESET_MS = 500;
 const OFFSCREEN_STOP_DELAY_MS = 10_000;
-const HAVE_CURRENT_DATA = 2;
 const EMPTY_POSTER = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 let autoStaggerIndex = 0;
 let autoStaggerLastTouch = 0;
@@ -50,6 +50,7 @@ export interface CameraStream {
   readonly activeMode: Ref<ActiveStreamingMode>;
   readonly activeResolution: Ref<StreamingRole>;
   readonly degradedFrom: Ref<StreamingRole | null>;
+  readonly degradeReason: Ref<StreamDegradeReason | null>;
   readonly unsupported: Ref<boolean>;
   readonly hasAudio: Ref<boolean>;
   readonly hasBackchannel: Ref<boolean>;
@@ -83,7 +84,7 @@ export interface CameraStream {
   restart: () => Promise<void>;
   resumeFromStandby: () => void;
   setMode: (mode: VideoStreamingMode) => Promise<void>;
-  setResolution: (resolution: StreamingRole) => Promise<void>;
+  setResolution: (resolution: StreamingSource) => Promise<void>;
   setMicrophone: (track: MediaStreamTrack | null) => Promise<void>;
   setActivityMode: (mode: CameraActivityMode) => void;
   reportActivity: (hasActivity: boolean) => void;
@@ -100,7 +101,7 @@ export interface CameraStream {
 export interface UseCameraStreamOptions {
   camera: MaybeRefOrGetter<string | ReactiveCameraDevice>;
   mode?: MaybeRefOrGetter<VideoStreamingMode>;
-  resolution?: MaybeRefOrGetter<StreamingRole>;
+  resolution?: MaybeRefOrGetter<StreamingSource>;
   activityMode?: MaybeRefOrGetter<CameraActivityMode>;
   activityConfig?: ActivityModeConfig;
   autoStart?: MaybeRefOrGetter<boolean>;
@@ -181,14 +182,17 @@ export function useCameraStream(options: UseCameraStreamOptions): CameraStream {
   );
 
   const isCameraDisabled = computed(() => cameraDeviceRef.value?.disabled.value === true);
-  const status = computed<StreamStatus>(() => currentStream.value?.status.value ?? 'idle');
-  const isPlaying = computed(() => currentStream.value?.isPlaying.value ?? false);
+  // the last picture stays up while auto changes the quality, nothing outside needs to know
+  const adjusting = computed(() => currentStream.value?.adjusting?.value ?? false);
+  const status = computed<StreamStatus>(() => (adjusting.value ? 'connected' : (currentStream.value?.status.value ?? 'idle')));
+  const isPlaying = computed(() => adjusting.value || (currentStream.value?.isPlaying.value ?? false));
   const stalled = computed(() => currentStream.value?.stalled?.value ?? false);
-  const connectionPath = computed(() => currentStream.value?.connectionPath?.value);
+  const connectionPath = computed<StreamConnectionPath | undefined>((before) => (adjusting.value ? before : currentStream.value?.connectionPath?.value));
   const webrtcUnreachable = computed(() => currentStream.value?.webrtcUnreachable?.value ?? false);
   const activeMode = computed<ActiveStreamingMode>(() => currentStream.value?.activeMode.value ?? 'webrtc');
   const activeResolution = computed<StreamingRole>(() => currentStream.value?.activeResolution.value ?? 'low-resolution');
   const degradedFrom = computed(() => currentStream.value?.degradedFrom.value ?? null);
+  const degradeReason = computed(() => currentStream.value?.degradeReason.value ?? null);
   const unsupported = computed(() => status.value === 'unsupported');
   const hasAudio = computed(() => currentStream.value?.hasAudio.value ?? false);
   const hasBackchannel = computed(() => currentStream.value?.hasBackchannel.value ?? false);
@@ -291,21 +295,6 @@ export function useCameraStream(options: UseCameraStreamOptions): CameraStream {
     return status.value !== 'idle' && status.value !== 'closed' && status.value !== 'unsupported';
   }
 
-  function capturePoster(): void {
-    const video = videoElement.value;
-    if (!video || video.readyState < HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return;
-    const tileWidth = Math.round((containerElement.value?.clientWidth || video.videoWidth) * (globalThis.devicePixelRatio || 1));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.min(video.videoWidth, tileWidth);
-    canvas.height = Math.round((video.videoHeight * canvas.width) / video.videoWidth);
-    try {
-      canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
-      video.poster = canvas.toDataURL('image/jpeg', 0.8);
-    } catch {
-      // a frame the canvas may not read keeps the empty poster
-    }
-  }
-
   function clearOffscreenTimer(): void {
     clearTimeout(offscreenTimer);
     offscreenTimer = undefined;
@@ -349,7 +338,9 @@ export function useCameraStream(options: UseCameraStreamOptions): CameraStream {
       offscreenTimer = setTimeout(stopOffscreen, OFFSCREEN_STOP_DELAY_MS);
       return;
     }
-    capturePoster();
+    const video = videoElement.value;
+    const picture = video && captureFrame(video, containerElement.value);
+    if (video && picture) video.poster = picture;
     currentStream.value?.stop();
     stoppedOffscreen = true;
   }
@@ -639,7 +630,7 @@ export function useCameraStream(options: UseCameraStreamOptions): CameraStream {
     await currentStream.value?.setMode(mode);
   }
 
-  async function setResolution(resolution: StreamingRole): Promise<void> {
+  async function setResolution(resolution: StreamingSource): Promise<void> {
     await currentStream.value?.setResolution(resolution);
   }
 
@@ -981,6 +972,7 @@ export function useCameraStream(options: UseCameraStreamOptions): CameraStream {
     activeMode,
     activeResolution,
     degradedFrom,
+    degradeReason,
     unsupported,
     hasAudio,
     hasBackchannel,

@@ -1,4 +1,4 @@
-import type { StreamingRole } from '@camera.ui/sdk';
+import type { StreamingSource } from '@camera.ui/sdk';
 import type { ShallowRef } from 'vue';
 import type { ReactiveStream, VideoStreamingMode } from './types.js';
 
@@ -15,7 +15,7 @@ export interface CachedStreamEntry {
 
 export interface AcquireOptions {
   mode?: VideoStreamingMode;
-  resolution?: StreamingRole;
+  resolution?: StreamingSource;
 }
 
 export interface StreamManagerConfig {
