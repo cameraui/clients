@@ -57,7 +57,7 @@
   "dependencies": {
     "@camera.ui/logger": ">=0.0.4",
     "@camera.ui/rpc": ">=1.1.7",
-    "axios": ">=1.22.0",
+    "axios": ">=1.23.0",
     "socket.io-client": ">=4.8.4"
   },
   "devDependencies": {
