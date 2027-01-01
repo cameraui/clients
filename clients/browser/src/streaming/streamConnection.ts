@@ -825,7 +825,11 @@ export class StreamConnection implements ReactiveStream {
     const stopSourcesWatch = watch(
       () => this.camera.value?.sources.value,
       () => {
-        if (this.status.value !== 'unsupported') return;
+        if (this.status.value !== 'unsupported') {
+          // the stream of a source that was switched off runs on
+          if (this.source.value) this.applyResolution();
+          return;
+        }
         this.stop();
         this.start();
       },
