@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, effectScope, isReactive, isRef, ref, shallowRef, watch } from 'vue';
 
 import { CAMERA_UI_INJECTION_KEY } from '../../plugin.js';
+import { refreshClientStates } from '../resetClientState.js';
 import {
   acquireSensorManager,
   clearSensorCache,
@@ -882,6 +883,63 @@ describe('live sensor scopes', () => {
     expect(result.byId.sensor.value?.properties.detected).toBe(true);
     expect(result.byType.sensor.value?.properties.detected).toBe(true);
     expect(result.typed.sensor.value?.properties.detected).toBe(true);
+    stop();
+  });
+
+  it('catch up on what changed while the same client was away', async () => {
+    const rpc = fakeRpc();
+
+    const { result, stop } = inContext(rpc.client, () => useSensorById('cam-1', 'motion-1'));
+    await vi.advanceTimersByTimeAsync(0);
+    rpc.write('motion-1', 'detected', true);
+    rpc.seed('motion-1', { detected: false });
+    refreshClientStates();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(result.sensor.value?.properties.detected).toBe(false);
+    stop();
+  });
+
+  it('keep a change that arrives while the reconnect still waits for the snapshot', async () => {
+    const rpc = fakeRpc();
+    const manager = createSensorManager(rpc.client);
+    await manager.ensureInitialized();
+    rpc.write('motion-1', 'detected', true);
+    const answer = deferred<Record<string, unknown>>();
+    const older = rpc.states();
+    rpc.getSensorStates.mockReturnValueOnce(answer.promise);
+
+    const reconnected = manager.reconnect();
+    await flush();
+    rpc.write('motion-1', 'detected', false);
+    answer.resolve(older);
+    await reconnected;
+
+    expect(manager.getSensor('motion-1')?.properties.detected).toBe(false);
+    expect(rpc.getSensorStates).toHaveBeenCalledTimes(2);
+    rpc.write('motion-1', 'detected', true);
+    expect(manager.getSensor('motion-1')?.properties.detected).toBe(true);
+    manager.close();
+    expect(rpc.active()).toBe(0);
+  });
+
+  it('send a switched value only once when the phone slept before the answer', async () => {
+    const rpc = fakeRpc();
+    const client = shallowRef<RPCClient | undefined>(rpc.client);
+    const { result, stop } = inContext(client, () => useSensorById('cam-1', 'motion-1'));
+    await vi.advanceTimersByTimeAsync(0);
+    rpc.updateValue.mockImplementation(async () => {
+      vi.setSystemTime(Date.now() + 60 * 60_000);
+      client.value = undefined;
+      setTimeout(() => (client.value = rpc.client), 500);
+      throw Object.assign(new Error('timed out'), { code: 'TIMEOUT' });
+    });
+
+    const write = result.sensor.value!.setProperty('detected', true).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(await write).toMatchObject({ code: 'TIMEOUT' });
+    expect(rpc.updateValue).toHaveBeenCalledTimes(1);
     stop();
   });
 

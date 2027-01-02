@@ -23,4 +23,5 @@ export function refreshClientSubscriptions(): void {
 export function refreshClientStates(): void {
   forgetPluginStatus();
   refreshAllCameraDevices();
+  reconnectAllSensorManagers();
 }

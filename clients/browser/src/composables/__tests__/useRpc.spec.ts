@@ -156,6 +156,40 @@ describe('rpcCall retry', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
+  it('does not send a call again that has become too old, a phone may have slept over it', async () => {
+    const client = fakeClient();
+    const rpcRef = shallowRef<RPCClient | undefined>(client);
+    let attempts = 0;
+    const fn = vi.fn(async () => {
+      attempts++;
+      vi.setSystemTime(Date.now() + 60 * 60_000);
+      rpcRef.value = undefined;
+      setTimeout(() => (rpcRef.value = client), 500);
+      throw rpcError('TIMEOUT', 'timed out');
+    });
+
+    const { error } = await settle(rpcCall(rpcRef, fn, { sendWithinMs: 15_000 }));
+
+    expect((error as { code?: string }).code).toBe('TIMEOUT');
+    expect(attempts).toBe(1);
+  });
+
+  it('sends a call again after a short drop', async () => {
+    const client = fakeClient();
+    const rpcRef = shallowRef<RPCClient | undefined>(client);
+    const fn = vi.fn().mockImplementationOnce(async () => {
+      rpcRef.value = undefined;
+      setTimeout(() => (rpcRef.value = client), 500);
+      throw rpcError('TIMEOUT', 'timed out');
+    });
+    fn.mockResolvedValueOnce('done');
+
+    const { value } = await settle(rpcCall(rpcRef, fn, { sendWithinMs: 15_000 }));
+
+    expect(value).toBe('done');
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
   it('gives up after maxRetries on a link that keeps failing', async () => {
     const client = fakeClient({ isConnected: false, isClosed: false });
     const rpcRef = shallowRef<RPCClient | undefined>(client);

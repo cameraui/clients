@@ -778,7 +778,7 @@ export interface ReactiveSensorManager {
 
 interface InternalReactiveSensor extends ReactiveSensor {
   _notifyCapabilitiesChanged(): void;
-  _update(data: StoredSensorData, state: SensorRefreshedState): void;
+  _update(data: StoredSensorData, state: SensorRefreshedState, changed?: ReadonlySet<string>): void;
 }
 
 interface InternalSensorManager extends ReactiveSensorManager {
@@ -812,6 +812,8 @@ function sameIdentity(sensor: ReactiveSensor, data: StoredSensorData): boolean {
 const WRITE_SETTLE_MS = 3_000;
 // a tap without a link fails soon instead of firing late
 const WRITE_CONNECT_TIMEOUT_MS = 3_000;
+// a phone that slept over a tap must not unlock the door again when it wakes
+const WRITE_SEND_WITHIN_MS = WRITE_CALL_TIMEOUT_MS + WRITE_CONNECT_TIMEOUT_MS;
 
 function createReactiveSensor(data: StoredSensorData, state: SensorRefreshedState, rpcRef: ShallowRef<RPCClient | undefined>): InternalReactiveSensor {
   const displayName = ref(state.displayName ?? data.displayName ?? data.name);
@@ -882,7 +884,7 @@ function createReactiveSensor(data: StoredSensorData, state: SensorRefreshedStat
           .createProxy<{ updateValue(property: string, value: unknown): Promise<void> }>(sensorNamespace, { timeout: WRITE_CALL_TIMEOUT_MS })
           .updateValue(property, value),
       // a command that may have run must not run twice
-      { connectTimeoutMs: WRITE_CONNECT_TIMEOUT_MS, maxRetries: command ? 0 : undefined },
+      { connectTimeoutMs: WRITE_CONNECT_TIMEOUT_MS, sendWithinMs: WRITE_SEND_WITHIN_MS, maxRetries: command ? 0 : undefined },
     );
   }
 
@@ -957,8 +959,8 @@ function createReactiveSensor(data: StoredSensorData, state: SensorRefreshedStat
 
     _notifyCapabilitiesChanged: notifyCapabilitiesChanged,
 
-    _update(next: StoredSensorData, nextState: SensorRefreshedState): void {
-      displayName.value = nextState.displayName ?? next.displayName ?? next.name;
+    _update(next: StoredSensorData, nextState: SensorRefreshedState, changed: ReadonlySet<string> = new Set()): void {
+      if (!changed.has('sensor:displayName:changed')) displayName.value = nextState.displayName ?? next.displayName ?? next.name;
       if (!sameList(assignedCameraIds.value, next.assignedCameraIds)) assignedCameraIds.value = [...next.assignedCameraIds];
       roomId.value = next.roomId;
       exposed.value = next.exposed;
@@ -967,14 +969,16 @@ function createReactiveSensor(data: StoredSensorData, state: SensorRefreshedStat
 
       const nextProperties = nextState.properties ?? {};
       for (const property of Object.keys(properties)) {
-        if (!(property in nextProperties)) delete properties[property];
+        if (!(property in nextProperties) && !changed.has(property)) delete properties[property];
       }
-      Object.assign(properties, nextProperties);
+      for (const [property, value] of Object.entries(nextProperties)) {
+        if (!changed.has(property)) properties[property] = value;
+      }
 
       propertySpecs.value = nextState.propertySpecs ?? next.propertySpecs ?? {};
 
       const nextCapabilities = nextState.capabilities ?? next.capabilities ?? [];
-      if (!sameList(capabilities.value, nextCapabilities)) {
+      if (!changed.has('sensor:capabilities:changed') && !sameList(capabilities.value, nextCapabilities)) {
         capabilities.value = nextCapabilities;
         notifyCapabilitiesChanged();
       }
@@ -1344,6 +1348,14 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
       privateUnsubscribe = await subscribePrivateDetections();
       assertCurrent(run);
 
+      // kept sensors listen before the snapshot, so what changes meanwhile is not lost
+      for (const sensor of previous.values()) {
+        if (!isLive(sensor)) continue;
+        refreshing.set(sensor.id, new Set());
+        await subscribeSensorSubject(sensor.id).catch(() => undefined);
+        assertCurrent(run);
+      }
+
       const [sensors, states] = await rpcCall(rpcRef, async (c) => {
         const proxy = c.createProxy<SensorRegistryRPC>(sensorsRpc);
         return Promise.all([proxy.getSensors(), proxy.getSensorStates()]);
@@ -1355,17 +1367,21 @@ function createScopedSensorManager(rpcOrContext: RPCClient | ReactiveCameraDevic
         const state = states[sensor.id] ?? { properties: {}, capabilities: [], type: sensor.type };
         const kept = previous.get(sensor.id);
         if (kept && sameIdentity(kept, sensor)) {
-          kept._update(sensor, state);
+          kept._update(sensor, state, refreshing.get(sensor.id));
           newMap.set(sensor.id, kept);
         } else {
           newMap.set(sensor.id, createReactiveSensor(sensor, state, rpcRef));
         }
       }
       sensorMap.value = newMap;
+      refreshing.clear();
+      for (const sensorId of [...sensorSubscriptions.keys()]) {
+        if (!newMap.has(sensorId)) unsubscribeFromSensorEvents(sensorId);
+      }
 
-      // a write between the snapshot above and these subscribes stays unseen until that key changes again
+      // a write to a new sensor between the snapshot above and these subscribes stays unseen until that key changes again
       for (const sensor of newMap.values()) {
-        if (!isLive(sensor)) continue;
+        if (!isLive(sensor) || sensorSubscriptions.has(sensor.id)) continue;
         await subscribeSensorSubject(sensor.id);
         assertCurrent(run);
       }

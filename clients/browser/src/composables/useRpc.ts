@@ -17,6 +17,7 @@ export interface RpcCallOptions {
   maxRetries?: number;
   awaitConnect?: boolean;
   connectTimeoutMs?: number;
+  sendWithinMs?: number;
   retryDelayMs?: (attempt: number) => number;
   shouldRetry?: (err: unknown, attempt: number) => boolean;
   retryOnTimeout?: boolean;
@@ -64,10 +65,12 @@ export async function rpcCall<T>(rpcRef: Readonly<ShallowRef<RPCClient | undefin
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
   const awaitConnect = options.awaitConnect ?? true;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const sendWithinMs = options.sendWithinMs ?? Infinity;
   const retryDelayMs = options.retryDelayMs ?? defaultRetryDelayMs;
   const shouldRetry = options.shouldRetry;
   const retryOnTimeout = options.retryOnTimeout ?? false;
   const signal = options.signal;
+  const startedAt = Date.now();
 
   // the transport swaps the client to undefined while the link is down, even when the same client comes back
   let linkChanges = 0;
@@ -83,6 +86,7 @@ export async function rpcCall<T>(rpcRef: Readonly<ShallowRef<RPCClient | undefin
         if (!awaitConnect) throw new Error('rpc: not connected');
         rpc = await waitForRpc(rpcRef, connectTimeoutMs, signal);
       }
+      if (Date.now() - startedAt > sendWithinMs) break;
 
       const changesAtStart = linkChanges;
       try {
@@ -98,7 +102,7 @@ export async function rpcCall<T>(rpcRef: Readonly<ShallowRef<RPCClient | undefin
   } finally {
     stopLinkWatch();
   }
-  throw lastError ?? new Error('rpc: max retries exceeded');
+  throw lastError ?? new Error('rpc: connect timeout');
 }
 
 export function useRpcCall<T>(fn: (rpc: RPCClient) => Promise<T>, options: UseRpcCallOptions = {}): UseRpcCallReturn<T> {
